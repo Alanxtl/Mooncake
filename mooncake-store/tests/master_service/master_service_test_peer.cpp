@@ -117,14 +117,14 @@ void MasterServiceTestPeer::SetNoFProbeFnForTesting(
 
 size_t MasterServiceTestPeer::GetMountedNoFSegmentCountForTesting() {
     std::vector<MountedNoFSegmentSnapshot> mounted_segments;
-    service_.nof_segment_manager_.GetMountedSegmentsSnapshot(mounted_segments);
+    mounted_segments = service_.nof_pool_.MountedNoFSegments();
     return mounted_segments.size();
 }
 
 bool MasterServiceTestPeer::IsNoFSegmentMountedForTesting(
     const UUID& segment_id) {
     std::vector<MountedNoFSegmentSnapshot> mounted_segments;
-    service_.nof_segment_manager_.GetMountedSegmentsSnapshot(mounted_segments);
+    mounted_segments = service_.nof_pool_.MountedNoFSegments();
     return std::any_of(
         mounted_segments.begin(), mounted_segments.end(),
         [&segment_id](const MountedNoFSegmentSnapshot& snapshot) {
@@ -207,8 +207,7 @@ MasterServiceTestPeer::RunTwoPhaseRemountForTesting(
         return {};
     }
     for (auto& plan : plans) {
-        auto err = MasterService::ImportRemountAllocator(
-            plan, service_.memory_allocator_type_);
+        auto err = service_.ImportRemountAllocator(plan);
         if (err != ErrorCode::OK) {
             return tl::make_unexpected(err);
         }

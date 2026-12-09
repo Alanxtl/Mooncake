@@ -14,7 +14,7 @@
 
 namespace mooncake {
 
-class SegmentPool::WriteAccess final {
+class SegmentPool::WriteAccess final : public TopologyView {
     struct TransactionKey {
         explicit TransactionKey() = default;
     };
@@ -37,6 +37,45 @@ class SegmentPool::WriteAccess final {
     tl::expected<RegionMountTxn, ErrorCode> PrepareAdopt(
         MountedRegion mounted, std::shared_ptr<BufferAllocatorBase> allocator,
         bool account_capacity_metrics);
+
+    ErrorCode MountSegment(const Segment&, ClientSessionSharedPtr,
+                           std::shared_ptr<BufferAllocatorBase> = nullptr);
+    ErrorCode MountSegment(const NoFSegment&, const UUID&);
+    tl::expected<RegionMountTxn, ErrorCode> PrepareRestore(
+        const NoFSegment&, const UUID&,
+        std::span<const AllocatedBuffer::Descriptor>);
+    ErrorCode ReMountSegment(const std::vector<Segment>&,
+                             ClientSessionSharedPtr);
+    ErrorCode ReMountSegment(const std::vector<NoFSegment>&, const UUID&);
+    ErrorCode ValidateRemountSegment(const Segment&, const UUID&) const;
+    struct RemountSegmentSpec {
+        const Segment* segment;
+        std::shared_ptr<BufferAllocatorBase> prebuilt_allocator;
+        std::vector<std::unique_ptr<AllocatedBuffer>>* buffers;
+    };
+    ErrorCode ApplyRemountSegments(const std::vector<RemountSegmentSpec>&,
+                                   const ClientSessionSharedPtr&);
+    void BindClientSession(const ClientSessionSharedPtr&);
+    void BindBufferToSegment(const UUID&, AllocatedBuffer&);
+    struct AllocatorReplacement {
+        UUID segment_id;
+        std::shared_ptr<BufferAllocatorBase> expected;
+        std::shared_ptr<BufferAllocatorBase> replacement;
+    };
+    bool ReplaceAllocators(const std::vector<AllocatorReplacement>&);
+    ErrorCode BeginUnmount(const UUID&, uint64_t& generation);
+    ErrorCode FinishUnmount(const UUID&, const UUID& owner, uint64_t generation,
+                            bool retain_name = false);
+    void ReleaseUnmountedSegmentName(const UUID&, const std::string&);
+    const PlacementIndex& Placement() const {
+        return segment_pool_.placement_index_;
+    }
+    std::shared_ptr<SegmentAllocatorRegistration> Registration(
+        const UUID& id) const;
+    ErrorCode SetRegistrationStatus(const std::string&, SegmentStatus);
+    void FenceDrainSource(const std::string&);
+    void ReleaseDrainSourceFence(const std::string&);
+    void SetDrainSourceStatus(const std::string&, SegmentStatus);
     void Clear() noexcept;
 
     tl::expected<RegionUnmountTxn, ErrorCode> PrepareUnmount(
@@ -60,7 +99,8 @@ class SegmentPool::WriteAccess final {
     tl::expected<RegionMountTxn, ErrorCode> PrepareWithLiveAllocations(
         const Segment& segment, const UUID& client_id,
         const std::vector<LiveAllocation>& live_allocations,
-        uint64_t imported_requested_bytes);
+        uint64_t imported_requested_bytes,
+        ClientSessionSharedPtr session = nullptr);
     ErrorCode EraseUnmountedRegion(const UUID& segment_id,
                                    const UUID& client_id,
                                    SegmentStatus expected_status,

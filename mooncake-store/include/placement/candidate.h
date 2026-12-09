@@ -4,17 +4,18 @@
 #include <memory>
 #include <utility>
 
-#include "allocator.h"
+#include "segment_allocator_registration.h"
 
 namespace mooncake {
 
 enum class AllocationCandidateKind {
     NATIVE = 0,
     CXL,
+    NOF,
 };
 
 inline constexpr size_t kAllocationCandidateKindCount =
-    static_cast<size_t>(AllocationCandidateKind::CXL) + 1;
+    static_cast<size_t>(AllocationCandidateKind::NOF) + 1;
 
 // A stable allocation endpoint published to PlacementIndex. RegionResource
 // owns the candidate and must outlive every placement reference to it.
@@ -25,22 +26,41 @@ class AllocationCandidate {
     virtual std::unique_ptr<AllocatedBuffer> Allocate(size_t size) const = 0;
     virtual AllocationCandidateKind Kind() const noexcept = 0;
 
-    size_t Capacity() const { return allocator_->capacity(); }
-    size_t Used() const { return allocator_->size(); }
+    size_t Capacity() const { return allocator_handle()->capacity(); }
+    size_t Used() const { return allocator_handle()->size(); }
 
     const std::shared_ptr<BufferAllocatorBase>& allocator_handle()
         const noexcept {
-        return allocator_;
+        return registration_->GetAllocator();
+    }
+
+    const std::shared_ptr<SegmentAllocatorRegistration>& registration() const {
+        return registration_;
+    }
+
+    void BindSession(const ClientSessionSharedPtr& session, bool active) {
+        if (session != registration_->GetClientSession()) {
+            registration_ = registration_->ReplaceClientSession(
+                session, allocator_handle(), active);
+        }
+    }
+
+    void ReplaceRegistration(
+        std::shared_ptr<SegmentAllocatorRegistration> next) {
+        registration_ = std::move(next);
     }
 
    protected:
     explicit AllocationCandidate(std::shared_ptr<BufferAllocatorBase> allocator)
-        : allocator_(std::move(allocator)) {}
+        : registration_(std::make_shared<SegmentAllocatorRegistration>(
+              std::move(allocator), SegmentLifetime(nullptr))) {}
 
-    BufferAllocatorBase& allocator() const noexcept { return *allocator_; }
+    BufferAllocatorBase& allocator() const noexcept {
+        return *allocator_handle();
+    }
 
    private:
-    std::shared_ptr<BufferAllocatorBase> allocator_;
+    std::shared_ptr<SegmentAllocatorRegistration> registration_;
 };
 
 }  // namespace mooncake

@@ -118,6 +118,56 @@ struct RegionDriverConfig {
     std::optional<CxlRegionDriverConfig> cxl;
 };
 
+class NativeRegionDriver : public RegionDriver {
+   public:
+    explicit NativeRegionDriver(BufferAllocatorType allocator_type,
+                                ReplicaType medium = ReplicaType::MEMORY)
+        : RegionDriver(allocator_type), medium_(medium) {}
+
+    tl::expected<RestoredBufferAllocator, ErrorCode> Open(
+        const RegionResourceSpec& spec,
+        const std::vector<LiveAllocation>& live = {}) const;
+    tl::expected<PreparedRegionResource, ErrorCode> PrepareOpen(
+        const RegionResourceSpec& spec,
+        const std::vector<LiveAllocation>& live_allocations) override;
+    tl::expected<PreparedRegionResource, ErrorCode> PrepareAdopt(
+        const RegionResourceSpec& spec,
+        std::shared_ptr<BufferAllocatorBase> allocator) override;
+
+   private:
+    ReplicaType medium_;
+};
+
+class NoFRegionDriver final : public NativeRegionDriver {
+   public:
+    explicit NoFRegionDriver(BufferAllocatorType type)
+        : NativeRegionDriver(type, ReplicaType::NOF_SSD) {}
+};
+
+class CxlRegionDriver final : public RegionDriver {
+   public:
+    explicit CxlRegionDriver(
+        std::shared_ptr<BufferAllocatorBase> global_allocator);
+    ~CxlRegionDriver() override;
+    void AdoptRestoredAllocator(
+        std::shared_ptr<BufferAllocatorBase> allocator) {
+        global_allocator_ = std::move(allocator);
+    }
+    const std::shared_ptr<BufferAllocatorBase>& Allocator() const {
+        return global_allocator_;
+    }
+
+    tl::expected<PreparedRegionResource, ErrorCode> PrepareOpen(
+        const RegionResourceSpec& spec,
+        const std::vector<LiveAllocation>& live_allocations) override;
+    tl::expected<PreparedRegionResource, ErrorCode> PrepareAdopt(
+        const RegionResourceSpec& spec,
+        std::shared_ptr<BufferAllocatorBase> allocator) override;
+
+   private:
+    std::shared_ptr<BufferAllocatorBase> global_allocator_;
+};
+
 tl::expected<RegionDriverRegistry, ErrorCode> CreateRegionDrivers(
     const RegionDriverConfig& config);
 

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 
+#include "client_liveness.h"
 #include "segment/region.h"
 #include "segment/status.h"
 
@@ -14,6 +15,8 @@ struct MountedRegion {
     RegionKind kind{RegionKind::HOST_MEMORY};
     // Assigned by Catalog on registration and each lifecycle transition.
     uint64_t generation{0};
+    uint64_t mount_order{0};
+    bool client_registration{false};
 };
 
 }  // namespace mooncake

@@ -345,13 +345,15 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateUsingRanker(
     ScopedPlacementReadAccess& placement,
     const ReplicaAllocationRequest& request, PlacementDiagnostics* diagnostics,
     const Ranker& ranker, bool use_host_affinity) {
-    constexpr auto kTargetKind = AllocationCandidateKind::NATIVE;
+    const auto target_kind = request.replicas.type == ReplicaType::NOF_SSD
+                                 ? AllocationCandidateKind::NOF
+                                 : AllocationCandidateKind::NATIVE;
     const auto& index = placement.GetView();
-    UpdateDiagnostics(index, request, kTargetKind, diagnostics);
+    UpdateDiagnostics(index, request, target_kind, diagnostics);
 
     auto& scratch = GetPlacementScratch();
-    ResolveEntries(index, request.placement, kTargetKind, scratch);
-    return AllocateWithRanker(placement, request, kTargetKind, scratch, ranker,
+    ResolveEntries(index, request.placement, target_kind, scratch);
+    return AllocateWithRanker(placement, request, target_kind, scratch, ranker,
                               use_host_affinity);
 }
 
@@ -359,6 +361,9 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateUsingPreferences(
     ScopedPlacementReadAccess& placement,
     const ReplicaAllocationRequest& request, PlacementDiagnostics* diagnostics,
     AllocationCandidateKind required_kind) {
+    if ((request.replicas.type == ReplicaType::NOF_SSD) !=
+        (required_kind == AllocationCandidateKind::NOF))
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
     const auto& index = placement.GetView();
     UpdateDiagnostics(index, request, required_kind, diagnostics);
 
@@ -371,7 +376,9 @@ tl::expected<Replica, ErrorCode> AllocateFromNamedEntry(
     ScopedPlacementReadAccess& placement, size_t size,
     std::string_view segment_name, ReplicaType replica_type,
     AllocationCandidateKind kind) {
-    if (size == 0 || segment_name.empty()) {
+    if (size == 0 || segment_name.empty() ||
+        (replica_type == ReplicaType::NOF_SSD) !=
+            (kind == AllocationCandidateKind::NOF)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     const auto* entry = placement.GetView().Find(segment_name, kind);
@@ -435,7 +442,9 @@ tl::expected<Replica, ErrorCode> ReplicaAllocator<Policy>::AllocateFrom(
     } else {
         return AllocateFromNamedEntry(placement, size, segment_name,
                                       replica_type,
-                                      AllocationCandidateKind::NATIVE);
+                                      replica_type == ReplicaType::NOF_SSD
+                                          ? AllocationCandidateKind::NOF
+                                          : AllocationCandidateKind::NATIVE);
     }
 }
 

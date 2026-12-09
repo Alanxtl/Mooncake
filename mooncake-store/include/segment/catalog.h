@@ -35,6 +35,7 @@ class RegionCatalog final {
    public:
     // Borrowed records and ranges must not outlive the owner's Pool lock.
     const MountedRegion* Find(const UUID& segment_id) const;
+    const MountedRegion* Current(std::string_view name) const;
     auto Regions() const { return std::views::all(records_); }
     auto RegionIds(std::string_view name) const {
         auto [first, last] = records_.get<1>().equal_range(name);
@@ -46,6 +47,8 @@ class RegionCatalog final {
     ErrorCode Register(const MountedRegion& mounted);
     bool Erase(const UUID& segment_id);
     bool SetStatus(const UUID& segment_id, SegmentStatus status);
+    void SetLocality(const UUID& id,
+                     const decltype(Segment::locality)& locality);
     void Clear();
     std::optional<UUID> FindOwnerClientId(std::string_view name) const;
 

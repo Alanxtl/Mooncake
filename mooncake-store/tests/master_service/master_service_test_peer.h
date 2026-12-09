@@ -312,11 +312,9 @@ class MasterServiceTestPeer {
         return service.need_mem_eviction_;
     }
 
-    static auto& NofSegmentManager(MasterService& service) {
-        return service.nof_segment_manager_;
-    }
-    static const auto& NofSegmentManager(const MasterService& service) {
-        return service.nof_segment_manager_;
+    static auto& NoFPool(MasterService& service) { return service.nof_pool_; }
+    static const auto& NoFPool(const MasterService& service) {
+        return service.nof_pool_;
     }
 
     static auto& OrderedOplogWriter(MasterService& service) {
@@ -362,11 +360,11 @@ class MasterServiceTestPeer {
         return service.root_fs_dir_;
     }
 
-    static auto& SegmentManager(MasterService& service) {
-        return service.segment_manager_;
+    static auto& MemoryPool(MasterService& service) {
+        return service.memory_pool_;
     }
-    static const auto& SegmentManager(const MasterService& service) {
-        return service.segment_manager_;
+    static const auto& MemoryPool(const MasterService& service) {
+        return service.memory_pool_;
     }
 
     static auto& MasterStateMutex(MasterService& service) {

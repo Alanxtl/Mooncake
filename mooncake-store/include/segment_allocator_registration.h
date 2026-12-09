@@ -8,8 +8,7 @@
 namespace mooncake {
 
 class AllocatorManager;
-class ScopedNoFSegmentAccess;
-class ScopedSegmentAccess;
+class AllocationCandidate;
 
 // Immutable binding of one BufferAllocatorBase and one SegmentLifetime
 // generation, paired with an atomic drain/invalidation gate. Allocator or
@@ -26,7 +25,6 @@ class SegmentAllocatorRegistration {
         return allocator_;
     }
 
-   private:
     SegmentAllocatorRegistration(std::shared_ptr<BufferAllocatorBase> allocator,
                                  SegmentLifetime lifetime,
                                  bool allocatable = true);
@@ -43,6 +41,7 @@ class SegmentAllocatorRegistration {
     void SetAllocatable(bool allocatable) noexcept;
     void Invalidate() noexcept;
 
+   private:
     const std::shared_ptr<BufferAllocatorBase> allocator_;
     // A registration property, not part of the incarnation state that buffers
     // carry: draining toggles this flag without invalidating existing buffers.
@@ -50,8 +49,7 @@ class SegmentAllocatorRegistration {
     SegmentLifetime lifetime_;
 
     friend class AllocatorManager;
-    friend class ScopedNoFSegmentAccess;
-    friend class ScopedSegmentAccess;
+    friend class AllocationCandidate;
 };
 
 }  // namespace mooncake

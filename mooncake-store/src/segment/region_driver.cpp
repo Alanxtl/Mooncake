@@ -9,25 +9,29 @@
 namespace mooncake {
 namespace {
 
-bool IsValidSpec(const RegionResourceSpec& spec) {
-    return spec.id != UUID{0, 0} && !spec.name.empty() && spec.base != 0 &&
-           spec.size != 0 &&
+bool IsValidSpec(const RegionResourceSpec& spec, bool allow_zero = false) {
+    return spec.id != UUID{0, 0} && !spec.name.empty() &&
+           (allow_zero || spec.base != 0) && spec.size != 0 &&
            spec.base <= std::numeric_limits<uintptr_t>::max() - spec.size;
 }
 
 class NativeAllocationCandidate final : public AllocationCandidate {
    public:
     explicit NativeAllocationCandidate(
-        std::shared_ptr<BufferAllocatorBase> allocator)
-        : AllocationCandidate(std::move(allocator)) {}
+        std::shared_ptr<BufferAllocatorBase> allocator, ReplicaType medium)
+        : AllocationCandidate(std::move(allocator)),
+          kind_(medium == ReplicaType::NOF_SSD
+                    ? AllocationCandidateKind::NOF
+                    : AllocationCandidateKind::NATIVE) {}
 
     std::unique_ptr<AllocatedBuffer> Allocate(size_t size) const override {
-        return allocator().allocate(size);
+        return registration()->Allocate(size);
     }
 
-    AllocationCandidateKind Kind() const noexcept override {
-        return AllocationCandidateKind::NATIVE;
-    }
+    AllocationCandidateKind Kind() const noexcept override { return kind_; }
+
+   private:
+    AllocationCandidateKind kind_;
 };
 
 class CxlAllocationCandidate final : public AllocationCandidate {
@@ -38,7 +42,7 @@ class CxlAllocationCandidate final : public AllocationCandidate {
           cxl_binding_name_(std::move(binding_name)) {}
 
     std::unique_ptr<AllocatedBuffer> Allocate(size_t size) const override {
-        auto buffer = allocator().allocate(size);
+        auto buffer = registration()->Allocate(size);
         if (buffer) {
             buffer->change_to_cxl(cxl_binding_name_);
         }
@@ -54,9 +58,9 @@ class CxlAllocationCandidate final : public AllocationCandidate {
 };
 
 std::unique_ptr<RegionResource> MakeNativeResource(
-    std::shared_ptr<BufferAllocatorBase> allocator) {
-    auto candidate =
-        std::make_unique<NativeAllocationCandidate>(std::move(allocator));
+    std::shared_ptr<BufferAllocatorBase> allocator, ReplicaType medium) {
+    auto candidate = std::make_unique<NativeAllocationCandidate>(
+        std::move(allocator), medium);
     return std::make_unique<RegionResource>(std::move(candidate));
 }
 
@@ -67,36 +71,6 @@ std::unique_ptr<RegionResource> MakeCxlResource(
         std::move(allocator), spec.name);
     return std::make_unique<RegionResource>(std::move(candidate));
 }
-
-class MemoryRegionDriver final : public RegionDriver {
-   public:
-    explicit MemoryRegionDriver(BufferAllocatorType allocator_type)
-        : RegionDriver(allocator_type) {}
-
-    tl::expected<PreparedRegionResource, ErrorCode> PrepareOpen(
-        const RegionResourceSpec& spec,
-        const std::vector<LiveAllocation>& live_allocations) override;
-    tl::expected<PreparedRegionResource, ErrorCode> PrepareAdopt(
-        const RegionResourceSpec& spec,
-        std::shared_ptr<BufferAllocatorBase> allocator) override;
-};
-
-class CxlRegionDriver final : public RegionDriver {
-   public:
-    explicit CxlRegionDriver(
-        std::shared_ptr<BufferAllocatorBase> global_allocator);
-    ~CxlRegionDriver() override;
-
-    tl::expected<PreparedRegionResource, ErrorCode> PrepareOpen(
-        const RegionResourceSpec& spec,
-        const std::vector<LiveAllocation>& live_allocations) override;
-    tl::expected<PreparedRegionResource, ErrorCode> PrepareAdopt(
-        const RegionResourceSpec& spec,
-        std::shared_ptr<BufferAllocatorBase> allocator) override;
-
-   private:
-    std::shared_ptr<BufferAllocatorBase> global_allocator_;
-};
 
 }  // namespace
 
@@ -196,7 +170,12 @@ bool RegionDriver::Reactivate(const UUID& id) {
     return true;
 }
 
-bool RegionDriver::Erase(const UUID& id) { return resources_.erase(id) != 0; }
+bool RegionDriver::Erase(const UUID& id) {
+    auto node = resources_.extract(id);
+    if (node.empty()) return false;
+    node.mapped()->candidate->registration()->Invalidate();
+    return true;
+}
 
 PreparedRegionResource RegionDriver::Stage(
     const UUID& id, std::unique_ptr<RegionResource> resource,
@@ -205,62 +184,47 @@ PreparedRegionResource RegionDriver::Stage(
                                   std::move(imported_buffers));
 }
 
-namespace {
-
-tl::expected<PreparedRegionResource, ErrorCode> MemoryRegionDriver::PrepareOpen(
+tl::expected<RestoredBufferAllocator, ErrorCode> NativeRegionDriver::Open(
     const RegionResourceSpec& spec,
-    const std::vector<LiveAllocation>& live_allocations) {
-    if (!IsValidSpec(spec)) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    if (live_allocations.empty()) {
+    const std::vector<LiveAllocation>& live) const {
+    if (!IsValidSpec(spec, medium_ == ReplicaType::NOF_SSD) ||
+        (medium_ == ReplicaType::NOF_SSD) !=
+            (spec.transport_protocol == "nvmeof"))
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    if (live.empty()) {
         auto allocator = CreateBufferAllocator(
             *allocator_type(), spec.name, spec.base, spec.size,
-            spec.transport_endpoint, spec.transport_protocol);
-        if (!allocator) {
-            return tl::make_unexpected(allocator.error());
-        }
-        return Stage(spec.id, MakeNativeResource(std::move(*allocator)));
+            spec.transport_endpoint, spec.transport_protocol, medium_);
+        if (!allocator) return tl::make_unexpected(allocator.error());
+        return RestoredBufferAllocator{std::move(*allocator), {}};
     }
+    return ImportBufferAllocator(*allocator_type(), spec.name, spec.base,
+                                 spec.size, spec.transport_endpoint,
+                                 spec.transport_protocol, live, medium_);
+}
 
-    if (*allocator_type() == BufferAllocatorType::CACHELIB) {
-        auto restored = ImportCachelibBufferAllocator(
-            spec.name, spec.base, spec.size, spec.transport_endpoint,
-            spec.transport_protocol, live_allocations);
-        if (!restored) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        auto resource = MakeNativeResource(std::move(restored->allocator));
-        return Stage(spec.id, std::move(resource),
-                     std::move(restored->buffers));
-    }
-    if (*allocator_type() == BufferAllocatorType::OFFSET) {
-        auto restored = ImportOffsetBufferAllocator(
-            spec.name, spec.base, spec.size, spec.transport_endpoint,
-            spec.transport_protocol, live_allocations);
-        if (!restored) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        auto resource = MakeNativeResource(std::move(restored->allocator));
-        return Stage(spec.id, std::move(resource),
-                     std::move(restored->buffers));
-    }
-    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+tl::expected<PreparedRegionResource, ErrorCode> NativeRegionDriver::PrepareOpen(
+    const RegionResourceSpec& spec,
+    const std::vector<LiveAllocation>& live_allocations) {
+    auto opened = Open(spec, live_allocations);
+    if (!opened) return tl::make_unexpected(opened.error());
+    return Stage(spec.id,
+                 MakeNativeResource(std::move(opened->allocator), medium_),
+                 std::move(opened->buffers));
 }
 
 tl::expected<PreparedRegionResource, ErrorCode>
-MemoryRegionDriver::PrepareAdopt(
+NativeRegionDriver::PrepareAdopt(
     const RegionResourceSpec& spec,
     std::shared_ptr<BufferAllocatorBase> allocator) {
-    if (!IsValidSpec(spec) || !allocator ||
+    if (!IsValidSpec(spec, medium_ == ReplicaType::NOF_SSD) || !allocator ||
         allocator->getSegmentName() != spec.name ||
         allocator->getTransportEndpoint() != spec.transport_endpoint ||
         allocator->getTransportProtocol() != spec.transport_protocol ||
         allocator->base() != spec.base || allocator->capacity() != spec.size) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return Stage(spec.id, MakeNativeResource(std::move(allocator)));
+    return Stage(spec.id, MakeNativeResource(std::move(allocator), medium_));
 }
 
 CxlRegionDriver::CxlRegionDriver(
@@ -299,14 +263,14 @@ tl::expected<PreparedRegionResource, ErrorCode> CxlRegionDriver::PrepareAdopt(
     return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
 }
 
-}  // namespace
-
 tl::expected<RegionDriverRegistry, ErrorCode> CreateRegionDrivers(
     const RegionDriverConfig& config) {
     RegionDriverRegistry drivers;
     drivers.emplace(
         RegionKind::HOST_MEMORY,
-        std::make_unique<MemoryRegionDriver>(config.memory_allocator));
+        std::make_unique<NativeRegionDriver>(config.memory_allocator));
+    drivers.emplace(RegionKind::NOF,
+                    std::make_unique<NoFRegionDriver>(config.memory_allocator));
     if (config.cxl) {
         auto allocator = CreateBufferAllocator(
             BufferAllocatorType::CACHELIB, config.cxl->path, DEFAULT_CXL_BASE,
@@ -323,9 +287,7 @@ tl::expected<RegionDriverRegistry, ErrorCode> CreateRegionDrivers(
 tl::expected<std::vector<LiveAllocation>, ErrorCode> BuildRegionLiveAllocations(
     const RegionResourceSpec& spec,
     std::span<const AllocatedBuffer::Descriptor> descriptors) {
-    if (spec.id == UUID{0, 0} || spec.name.empty() || spec.base == 0 ||
-        spec.size == 0 ||
-        spec.base > std::numeric_limits<uintptr_t>::max() - spec.size) {
+    if (!IsValidSpec(spec, spec.transport_protocol == "nvmeof")) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     const uintptr_t end = spec.base + spec.size;

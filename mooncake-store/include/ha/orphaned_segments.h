@@ -27,13 +27,12 @@ struct OrphanedReplica {
 // A memory segment an HA restore brought back without its client. Every
 // restored buffer on this segment points at `keepalive` and shares `lifetime`
 // (valid while orphaned; serving only if already mounted when restored), and
-// `charged_bytes` of them are counted as allocated on the segment until a
-// client re-adopts it.
+// the allocator tracks their surviving byte count until the client remounts.
 struct OrphanedSegment {
     StandbySegmentInfo info;
-    std::shared_ptr<BufferAllocatorBase> keepalive;
+    std::shared_ptr<StandbyBufferAllocator> keepalive;
     SegmentLifetime lifetime;
-    uint64_t charged_bytes = 0;
+    bool restored_cxl = false;
     // Live memory replicas restored onto the segment, grouped by tenant so
     // TenantId is not repeated per replica and remount looks up each namespace
     // once.
@@ -65,8 +64,8 @@ class OrphanedSegments {
     template <typename Func>
     void ForEachChargedSegment(Func&& fn) const {
         for (const auto& [name, orphan] : by_name_) {
-            if (orphan.charged_bytes > 0) {
-                fn(name, orphan.charged_bytes);
+            if (auto used = orphan.keepalive->size(); used) {
+                fn(name, used);
             }
         }
     }
@@ -117,7 +116,7 @@ class OrphanedSegments {
    private:
     static ErrorCode CheckMatch(const OrphanedSegment& orphan,
                                 const Segment& segment) {
-        if (segment.protocol == "cxl") {
+        if (segment.protocol == "cxl" && !orphan.restored_cxl) {
             return ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
         }
         if (orphan.info.segment_name != segment.name ||

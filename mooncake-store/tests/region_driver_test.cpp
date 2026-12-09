@@ -31,6 +31,33 @@ std::unique_ptr<RegionDriver> CreateTestDriver(RegionKind kind) {
     return driver.empty() ? nullptr : std::move(driver.mapped());
 }
 
+TEST(RegionDriverTest, NoFRestoresLiveExtentsAtNamespaceOffsetZero) {
+    for (const auto type :
+         {BufferAllocatorType::OFFSET, BufferAllocatorType::CACHELIB}) {
+        NoFRegionDriver driver(type);
+        auto spec = MakeSpec(0);
+        spec.transport_protocol = "nvmeof";
+        std::vector<AllocatedBuffer::Descriptor> descriptors{
+            {4096, 0, "nvmeof", spec.transport_endpoint}};
+        auto live = BuildRegionLiveAllocations(spec, descriptors);
+        ASSERT_TRUE(live);
+        auto prepared = driver.PrepareOpen(spec, *live);
+        ASSERT_TRUE(prepared);
+        const auto& buffers = prepared->imported_buffers();
+        ASSERT_EQ(buffers.size(), 1u);
+        EXPECT_EQ(buffers.front()->size(), 4096u);
+        EXPECT_GE(prepared->resource().allocator()->size(), 4096u);
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(buffers.front()->data()), 0u);
+        auto next = prepared->resource().allocator()->allocate(4096);
+        ASSERT_TRUE(next);
+        EXPECT_NE(reinterpret_cast<uintptr_t>(next->data()), 0u);
+        next.reset();
+        auto owned = prepared->TakeImportedBuffers();
+        owned.clear();
+        EXPECT_EQ(prepared->resource().allocator()->size(), 0u);
+    }
+}
+
 TEST(RegionDriverTest, PreparedResourceRollsBackUntilCommitted) {
     auto driver = CreateTestDriver(RegionKind::HOST_MEMORY);
     ASSERT_NE(driver, nullptr);

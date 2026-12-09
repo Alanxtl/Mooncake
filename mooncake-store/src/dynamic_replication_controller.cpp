@@ -285,8 +285,8 @@ DynamicReplicationController::FindReusableLease(
 
 std::optional<DynamicReplicationController::Plan>
 DynamicReplicationController::SelectPlan(
-    ScopedSegmentAccess& segment_access, const metadata::ObjectView& object,
-    const std::function<bool(const Replica&)>& is_readable,
+    const SegmentPool::ReadAccess& segment_access,
+    const metadata::ObjectView& object,
     const std::optional<std::string>& preferred_target_segment,
     std::string target_domain) const {
     const std::string& object_key = object.key();
@@ -309,8 +309,9 @@ DynamicReplicationController::SelectPlan(
     }
 
     metadata.VisitReplicas(
-        [&is_readable](const Replica& replica) {
-            return is_readable(replica) && replica.is_memory_replica();
+        [](const Replica& replica) {
+            return replica.is_memory_replica() && replica.is_completed() &&
+                   replica.is_available();
         },
         [&](const Replica& replica) {
             memory_replicas++;

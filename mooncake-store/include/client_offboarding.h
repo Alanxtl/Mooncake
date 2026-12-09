@@ -26,7 +26,7 @@ struct PreparedSegmentOffboarding {
     UUID segment_id;
     std::string segment_name;
     std::string transport_endpoint;
-    size_t metrics_dec_capacity{0};
+    size_t unmount_generation{0};
 };
 
 // Process-local residual work for one terminal Client incarnation. The job is

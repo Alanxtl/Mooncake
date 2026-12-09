@@ -9,7 +9,7 @@
 
 namespace mooncake {
 
-class SegmentPool::ReadAccess final {
+class SegmentPool::ReadAccess final : public TopologyView {
    public:
     ReadAccess(ReadAccess&&) noexcept = default;
     ReadAccess& operator=(ReadAccess&&) noexcept = delete;
@@ -18,9 +18,13 @@ class SegmentPool::ReadAccess final {
 
     const RegionCatalog& Catalog() const;
     const PlacementIndex& Placement() const;
+    AllocatorManager SnapshotPlacement(
+        const std::string& source = {},
+        ReplicaType medium = ReplicaType::MEMORY) const;
+    std::optional<UUID> GetOwnerClientId(const std::string& name) const;
+    std::vector<std::string> GetHostOrderedSegments(
+        const std::string& host, const std::string& key) const;
 
-    std::shared_ptr<BufferAllocatorBase> GetAllocator(
-        const UUID& region_id) const;
     // Usage of active placement candidates for this segment name and kind.
     ErrorCode QueryAllocationCandidates(std::string_view name,
                                         AllocationCandidateKind kind,

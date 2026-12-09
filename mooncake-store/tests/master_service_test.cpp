@@ -751,7 +751,7 @@ TEST(MasterFabricPlacementTest, PutUpsertCopyMoveRespectFabricBoundary) {
                                   ReplicaType::MEMORY));
     {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::MemoryPool(service).AcquireWriteAccess();
         ASSERT_EQ(access.SetSegmentStatusByName("a", SegmentStatus::DRAINING),
                   ErrorCode::OK);
         EXPECT_FALSE(access.IsSegmentAllocatable("a"));
@@ -2575,7 +2575,7 @@ TEST_F(MasterServiceTest,
 
     {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::MemoryPool(service).AcquireWriteAccess();
         ASSERT_EQ(access.SetSegmentStatusByName("B", SegmentStatus::DRAINING),
                   ErrorCode::OK);
     }
@@ -3256,8 +3256,8 @@ TEST_F(MasterServiceTest, PutStartPartialMemoryAllocationDoesNotArmEviction) {
     ASSERT_FALSE(MasterServiceTestPeer::NeedMemEviction(service));
     {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getAllocatorAccess();
-        EXPECT_TRUE(access.getAllocatorManager().hasEnoughServingNames(2));
+            MasterServiceTestPeer::MemoryPool(service).AcquireReadAccess();
+        EXPECT_TRUE(access.SnapshotPlacement().hasEnoughServingNames(2));
     }
 
     ReplicateConfig config;
@@ -4847,14 +4847,14 @@ TEST_F(MasterServiceTest, DrainJobRechecksCandidatesAndDiscoversLateReplica) {
     // Model a source replica published after the discovery walk.
     {
         auto segments =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::MemoryPool(service).AcquireWriteAccess();
         ASSERT_EQ(segments.SetSegmentStatusByName("source", SegmentStatus::OK),
                   ErrorCode::OK);
     }
     const auto late = PutObjectOnSegment(service, source.client_id, "source");
     {
         auto segments =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::MemoryPool(service).AcquireWriteAccess();
         ASSERT_EQ(
             segments.SetSegmentStatusByName("source", SegmentStatus::DRAINING),
             ErrorCode::OK);
@@ -5029,7 +5029,7 @@ TEST_F(MasterServiceTest,
     EXPECT_EQ(job->status, JobStatus::SUCCEEDED);
     EXPECT_EQ(job->succeeded_units, 2u);
     auto segments =
-        MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+        MasterServiceTestPeer::MemoryPool(service).AcquireWriteAccess();
     for (const auto& id : {first.segment_id, second.segment_id}) {
         SegmentStatus status = SegmentStatus::UNDEFINED;
         ASSERT_EQ(segments.GetSegmentStatusById(id, status), ErrorCode::OK);
@@ -5048,7 +5048,7 @@ TEST_F(MasterServiceTest, DrainJobWaitsForReclamationOnEarlierRegistration) {
     std::unique_ptr<AllocatedBuffer> buffer;
     {
         auto segments =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::MemoryPool(service).AcquireWriteAccess();
         auto allocator = segments.GetAllocator(first.segment_id);
         ASSERT_TRUE(allocator);
         buffer = allocator->allocate(1024);
@@ -5367,8 +5367,8 @@ TEST_F(MasterServiceTest, MnnvlDrainSelectsOnlySameFabricAndConverges) {
         auto job_id = service.CreateDrainJob(request);
         ASSERT_TRUE(job_id);
         {
-            auto access = MasterServiceTestPeer::SegmentManager(service)
-                              .getSegmentAccess();
+            auto access =
+                MasterServiceTestPeer::MemoryPool(service).AcquireWriteAccess();
             EXPECT_FALSE(access.IsSegmentAllocatable("source"));
         }
 
@@ -6304,14 +6304,14 @@ TEST_F(MasterServiceTest,
     std::shared_ptr<BufferAllocatorBase> retired_allocator;
     {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::MemoryPool(service).AcquireWriteAccess();
         retired_allocator = access.GetAllocator(retired.id);
     }
     AllocatorManager retained;
     {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getAllocatorAccess();
-        retained = access.SnapshotAllocatorManager();
+            MasterServiceTestPeer::MemoryPool(service).AcquireReadAccess();
+        retained = access.SnapshotPlacement();
     }
     const auto* registrations = retained.getAllocators(retired.name);
     ASSERT_NE(registrations, nullptr);
@@ -6482,10 +6482,9 @@ TEST_F(MasterServiceTest,
         MakeSegment("offboarding_blocked_segment", /*base=*/0x400000000);
     ASSERT_TRUE(service.MountSegment(prepared_segment, client_id).has_value());
     ASSERT_TRUE(service.MountSegment(blocked_segment, client_id).has_value());
-    size_t blocked_metrics_dec_capacity = 0;
-    ASSERT_EQ(ErrorCode::OK,
-              PrepareUnmountSegmentForTest(service, blocked_segment.id,
-                                           blocked_metrics_dec_capacity));
+    size_t blocked_unmount_generation = 0;
+    ASSERT_EQ(ErrorCode::OK, BeginUnmountForTest(service, blocked_segment.id,
+                                                 blocked_unmount_generation));
 
     ClientOffboardingJob job;
     job.client_id = client_id;
@@ -6500,19 +6499,19 @@ TEST_F(MasterServiceTest,
     EXPECT_EQ(job.prepared_segments.front().segment_id, prepared_segment.id);
     EXPECT_FALSE(job.metadata_cleanup_accepted);
     const auto retained_capacity =
-        job.prepared_segments.front().metrics_dec_capacity;
+        job.prepared_segments.front().unmount_generation;
 
     // Its own prepared segment is still mounted, but must not be prepared, or
     // mistaken for another unmount's, a second time.
     ASSERT_FALSE(ProcessClientOffboardingForTest(service, job));
     ASSERT_EQ(job.prepared_segments.size(), 1u);
     EXPECT_EQ(job.prepared_segments.front().segment_id, prepared_segment.id);
-    EXPECT_EQ(job.prepared_segments.front().metrics_dec_capacity,
+    EXPECT_EQ(job.prepared_segments.front().unmount_generation,
               retained_capacity);
 
-    ASSERT_EQ(ErrorCode::OK, CommitUnmountSegmentForTest(
-                                 service, blocked_segment.id, client_id,
-                                 blocked_metrics_dec_capacity));
+    ASSERT_EQ(ErrorCode::OK,
+              FinishUnmountForTest(service, blocked_segment.id, client_id,
+                                   blocked_unmount_generation));
     ASSERT_TRUE(ProcessClientOffboardingForTest(service, job));
     EXPECT_TRUE(job.prepared_segments.empty());
     EXPECT_FALSE(FindClientLivenessForTest(service, client_id));
@@ -6530,7 +6529,7 @@ TEST_F(MasterServiceTest, SessionManagerOwnsOffboardingShutdown) {
         ASSERT_TRUE(service.MountSegment(segment, client_id).has_value());
         size_t capacity = 0;
         ASSERT_EQ(ErrorCode::OK,
-                  PrepareUnmountSegmentForTest(service, segment.id, capacity));
+                  BeginUnmountForTest(service, segment.id, capacity));
 
         // UNMOUNTING keeps the automatically scheduled cleanup retrying.
         WaitUntil([&] { return HasPendingOffboardingForTest(service); },
@@ -6538,9 +6537,8 @@ TEST_F(MasterServiceTest, SessionManagerOwnsOffboardingShutdown) {
         QuiesceClientSessionsForTest(service);
         ASSERT_TRUE(HasPendingOffboardingForTest(service));
         if (finish_cleanup) {
-            ASSERT_EQ(ErrorCode::OK,
-                      CommitUnmountSegmentForTest(service, segment.id,
-                                                  client_id, capacity));
+            ASSERT_EQ(ErrorCode::OK, FinishUnmountForTest(service, segment.id,
+                                                          client_id, capacity));
             // Quiesce stops monitoring, not the cleanup worker or barrier.
             WaitUntil([&] { return !HasPendingOffboardingForTest(service); },
                       std::chrono::seconds(10));
@@ -6552,9 +6550,8 @@ TEST_F(MasterServiceTest, SessionManagerOwnsOffboardingShutdown) {
         // cleanup.
         EXPECT_EQ(HasPendingOffboardingForTest(service), !finish_cleanup);
         if (!finish_cleanup) {
-            ASSERT_EQ(ErrorCode::OK,
-                      CommitUnmountSegmentForTest(service, segment.id,
-                                                  client_id, capacity));
+            ASSERT_EQ(ErrorCode::OK, FinishUnmountForTest(service, segment.id,
+                                                          client_id, capacity));
         }
     }
 }

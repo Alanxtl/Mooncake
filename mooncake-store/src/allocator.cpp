@@ -243,11 +243,47 @@ std::ostream& operator<<(std::ostream& os, const AllocatedBuffer& buffer) {
               << "buffer_ptr: " << static_cast<void*>(buffer.data()) << " }";
 }
 
+// CacheLib uses nullptr as allocation failure. Namespace offset zero is a
+// valid NVMe-oF address, so this allocator uses a non-zero internal slab base
+// and translates only handles belonging to a zero-based namespace.
+class NoFZeroBaseCachelibAllocator final : public CachelibBufferAllocator {
+   public:
+    static constexpr uintptr_t kArenaBase = facebook::cachelib::Slab::kSize;
+    NoFZeroBaseCachelibAllocator(std::string name, size_t size,
+                                 std::string endpoint, std::string protocol)
+        : CachelibBufferAllocator(std::move(name), kArenaBase, size,
+                                  std::move(endpoint), std::move(protocol),
+                                  ReplicaType::NOF_SSD) {}
+    uintptr_t base() const override { return 0; }
+    static void ToNamespaceOffset(AllocatedBuffer& buffer) {
+        buffer.buffer_ptr_ = reinterpret_cast<void*>(
+            reinterpret_cast<uintptr_t>(buffer.buffer_ptr_) - kArenaBase);
+    }
+    std::unique_ptr<AllocatedBuffer> allocate(size_t size) override {
+        auto buffer = CachelibBufferAllocator::allocate(size);
+        if (buffer) ToNamespaceOffset(*buffer);
+        return buffer;
+    }
+    void deallocate(AllocatedBuffer* buffer) override {
+        buffer->buffer_ptr_ = reinterpret_cast<void*>(
+            reinterpret_cast<uintptr_t>(buffer->buffer_ptr_) + kArenaBase);
+        CachelibBufferAllocator::deallocate(buffer);
+    }
+};
+
 tl::expected<std::shared_ptr<CachelibBufferAllocator>, ErrorCode>
 CachelibBufferAllocator::Create(std::string segment_name, size_t base,
                                 size_t size, std::string transport_endpoint,
                                 std::string transport_protocol,
                                 ReplicaType replica_type) {
+    if (base == 0 && replica_type == ReplicaType::NOF_SSD) {
+        if (!IsValidCachelibLayout(NoFZeroBaseCachelibAllocator::kArenaBase,
+                                   size))
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        return std::make_shared<NoFZeroBaseCachelibAllocator>(
+            std::move(segment_name), size, std::move(transport_endpoint),
+            std::move(transport_protocol));
+    }
     if (!IsValidCachelibLayout(base, size)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -421,8 +457,15 @@ std::optional<RestoredCachelibBufferAllocator> ImportCachelibBufferAllocator(
     std::string segment_name, size_t base, size_t size,
     std::string transport_endpoint, std::string transport_protocol,
     const std::vector<LiveAllocation>& allocations, ReplicaType replica_type) {
-    if (replica_type != ReplicaType::MEMORY ||
-        !IsValidCachelibLayout(base, size)) {
+    const bool zero_namespace =
+        base == 0 && replica_type == ReplicaType::NOF_SSD;
+    const auto arena_base =
+        zero_namespace ? NoFZeroBaseCachelibAllocator::kArenaBase : base;
+    if ((replica_type != ReplicaType::MEMORY &&
+         replica_type != ReplicaType::NOF_SSD) ||
+        (replica_type == ReplicaType::NOF_SSD &&
+         transport_protocol != "nvmeof") ||
+        !IsValidCachelibLayout(arena_base, size)) {
         return std::nullopt;
     }
     std::vector<MemoryAllocator::ImportedAllocation> imports;
@@ -433,7 +476,7 @@ std::optional<RestoredCachelibBufferAllocator> ImportCachelibBufferAllocator(
             return std::nullopt;
         }
         imports.push_back(
-            {reinterpret_cast<void*>(base + allocation.offset_from_base),
+            {reinterpret_cast<void*>(arena_base + allocation.offset_from_base),
              static_cast<uint32_t>(std::max<uint64_t>(allocation.requested_size,
                                                       kMinSliceSize))});
     }
@@ -453,7 +496,10 @@ std::optional<RestoredCachelibBufferAllocator> ImportCachelibBufferAllocator(
     std::vector<std::unique_ptr<AllocatedBuffer>> buffers;
     buffers.reserve(allocations.size());
     for (const auto& allocation : allocations) {
-        buffers.push_back(allocator->adoptImportedBuffer(allocation));
+        auto buffer = allocator->adoptImportedBuffer(allocation);
+        if (zero_namespace)
+            NoFZeroBaseCachelibAllocator::ToNamespaceOffset(*buffer);
+        buffers.push_back(std::move(buffer));
     }
     return RestoredCachelibBufferAllocator{std::move(allocator),
                                            std::move(buffers)};

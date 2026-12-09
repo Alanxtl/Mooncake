@@ -18,7 +18,7 @@
 #include "config/rpc_protocol_config.h"
 #include "config/rpc_timeout_config.h"
 #include "replica.h"
-#include "segment.h"
+#include "segment/nof_snapshot.h"
 #include "types.h"
 #include "rpc_types.h"
 #include "engram_coordinator.h"

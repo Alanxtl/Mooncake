@@ -9,6 +9,7 @@ namespace mooncake {
 namespace {
 
 RegionKind ClassifyRegion(const Segment& segment) {
+    if (segment.protocol == "nvmeof") return RegionKind::NOF;
     return segment.protocol == "cxl" ? RegionKind::CXL
                                      : RegionKind::HOST_MEMORY;
 }
@@ -53,7 +54,7 @@ tl::expected<RegionMountTxn, ErrorCode>
 SegmentPool::WriteAccess::PrepareWithLiveAllocations(
     const Segment& segment, const UUID& client_id,
     const std::vector<LiveAllocation>& live_allocations,
-    uint64_t imported_requested_bytes) {
+    uint64_t imported_requested_bytes, ClientSessionSharedPtr session) {
     const RegionKind kind = ClassifyRegion(segment);
     RegionDriver* driver = segment_pool_.GetDriver(kind);
     if (!driver) {
@@ -79,7 +80,8 @@ SegmentPool::WriteAccess::PrepareWithLiveAllocations(
         previous_allocator = existing_resource->allocator();
     } else {
         auto owner = catalog_.FindOwnerClientId(segment.name);
-        if (owner && *owner != client_id) {
+        if (!session && kind != RegionKind::NOF && owner &&
+            *owner != client_id) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
     }
@@ -90,9 +92,8 @@ SegmentPool::WriteAccess::PrepareWithLiveAllocations(
         return tl::make_unexpected(resource.error());
     }
     resource->resource().allocator()->SetLocality(segment.locality);
-    resource->resource().allocator()->AttachUsageTracker(
-        segment_pool_.usage_tracker_);
     MountedRegion mounted{segment, client_id, SegmentStatus::OK, kind};
+    mounted.client_registration = bool(session) || kind == RegionKind::NOF;
     if (existed) {
         mounted.status = existing->status;
     }
@@ -113,7 +114,7 @@ tl::expected<RegionMountTxn, ErrorCode> SegmentPool::WriteAccess::PrepareAdopt(
         return tl::make_unexpected(ErrorCode::SEGMENT_ALREADY_EXISTS);
     }
     auto owner = catalog_.FindOwnerClientId(mounted.segment.name);
-    if (owner && *owner != mounted.client_id) {
+    if (!mounted.client_registration && owner && *owner != mounted.client_id) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto resource = driver->PrepareAdopt(MakeResourceSpec(mounted.segment),
@@ -160,11 +161,16 @@ ErrorCode SegmentPool::WriteAccess::PublishMount(
             return ErrorCode::SEGMENT_ALREADY_EXISTS;
         }
         const auto owner = catalog_.FindOwnerClientId(mounted.segment.name);
-        if (owner && *owner != mounted.client_id) {
+        if (!mounted.client_registration && owner &&
+            *owner != mounted.client_id) {
             return ErrorCode::INVALID_PARAMS;
         }
     }
     auto& new_resource = prepared.resource();
+    if (existed)
+        segment_pool_.GetResource(mounted)
+            ->candidate->registration()
+            ->Invalidate();
     if (existed && mounted.status == SegmentStatus::OK) {
         auto& old_resource = *segment_pool_.GetResource(mounted);
         prepared.Commit();
@@ -185,11 +191,16 @@ ErrorCode SegmentPool::WriteAccess::PublishMount(
 
     new_resource.allocator()->AttachUsageTracker(segment_pool_.usage_tracker_);
 
-    if (account_capacity_metrics && mounted.kind == RegionKind::HOST_MEMORY &&
+    if (account_capacity_metrics && mounted.kind != RegionKind::CXL &&
         segment_pool_.capacity_accounted_region_ids_.insert(mounted.segment.id)
             .second) {
-        MasterMetricManager::instance().inc_total_mem_capacity(
-            mounted.segment.name, mounted.segment.size);
+        auto& metrics = MasterMetricManager::instance();
+        if (mounted.kind == RegionKind::NOF)
+            metrics.inc_total_nof_capacity(mounted.segment.name,
+                                           mounted.segment.size);
+        else
+            metrics.inc_total_mem_capacity(mounted.segment.name,
+                                           mounted.segment.size);
     }
     return ErrorCode::OK;
 }

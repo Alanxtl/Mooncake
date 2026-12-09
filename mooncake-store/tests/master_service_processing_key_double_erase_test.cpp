@@ -21,7 +21,7 @@
 //   1. MountSegment                     (a "ghost" client mounts a segment)
 //   2. PutStart without PutEnd          (the object stays processing with an
 //                                        incomplete replica on that segment)
-//   3. PrepareUnmountSegment            (ghost client expires; the replica's
+//   3. BeginUnmount            (ghost client expires; the replica's
 //                                        allocator weak_ptr expires, so
 //                                        has_invalid_mem_handle() == true)
 //   4. PutEnd (or any op constructing   (ctor cleanup: erases invalid replicas
@@ -102,12 +102,12 @@ class MasterServiceProcessingKeyDoubleEraseTest : public ::testing::Test {
         // 3. Ghost client expires: the segment allocator is destroyed,
         //    invalidating the replica's memory handle (weak_ptr expires).
         //    No ClearInvalidHandles sweep here (see file header).
-        size_t metrics_dec_capacity = 0;
+        size_t unmount_generation = 0;
         {
-            auto segment_access = MasterServiceTestPeer::SegmentManager(service)
-                                      .getSegmentAccess();
-            if (segment_access.PrepareUnmountSegment(
-                    segment.id, metrics_dec_capacity) != ErrorCode::OK) {
+            auto segment_access =
+                MasterServiceTestPeer::MemoryPool(service).AcquireWriteAccess();
+            if (segment_access.BeginUnmount(segment.id, unmount_generation) !=
+                ErrorCode::OK) {
                 ::_exit(kExitUnmountFailed);
             }
         }

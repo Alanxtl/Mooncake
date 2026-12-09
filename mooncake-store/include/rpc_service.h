@@ -14,7 +14,7 @@
 #include "rpc_types.h"
 #include "master_config.h"
 #include "kv_event/kv_event_publisher.h"
-#include "segment.h"
+#include "segment/nof_snapshot.h"
 #include "gather_read_directory.h"
 
 namespace mooncake {

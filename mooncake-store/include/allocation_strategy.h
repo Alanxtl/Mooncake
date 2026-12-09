@@ -20,15 +20,13 @@
 namespace mooncake {
 
 class LocalSsdManager;
-class ScopedAllocatorAccess;
-class ScopedSegmentAccess;
 
 /**
  * @brief A container for managing valid allocators.
  *
  * @note Thread safety: External synchronization is required for thread-safe
  * usage of this class. In this codebase, thread safety is provided by
- * `SegmentManager`'s `segment_mutex_`.
+ * `SegmentPool`'s `pool_mutex_`.
  */
 class AllocatorManager {
    public:
@@ -298,7 +296,10 @@ class AllocatorManager {
         }
     }
 
-   private:
+    void SetOwner(const std::string& name, const UUID& owner) {
+        owner_by_name_[name] = owner;
+    }
+
     void addRegistration(
         const std::string& name,
         const std::shared_ptr<SegmentAllocatorRegistration>& registration) {
@@ -308,6 +309,7 @@ class AllocatorManager {
         allocators_[name].push_back(registration);
     }
 
+   private:
     // Name array for randomly picking allocators.
     std::vector<std::string> names_;
     // Segment name to allocator registrations mapping.
@@ -317,7 +319,6 @@ class AllocatorManager {
     std::unordered_map<std::string, UUID> owner_by_name_;
     std::vector<std::string> preferred_hcas_;
     std::unordered_map<std::string, Segment> segment_metadata_;
-    friend class ScopedSegmentAccess;
 };
 
 /**
@@ -380,15 +381,6 @@ class AllocationStrategy {
         const std::set<std::string>& excluded_segments =
             std::set<std::string>(),
         const ReplicaType replica_type = ReplicaType::MEMORY) = 0;
-
-    virtual tl::expected<std::vector<Replica>, ErrorCode> Allocate(
-        const ScopedAllocatorAccess& placement, const size_t slice_length,
-        const size_t replica_num = 1,
-        const std::vector<std::string>& preferred_segments =
-            std::vector<std::string>(),
-        const std::set<std::string>& excluded_segments =
-            std::set<std::string>(),
-        const ReplicaType replica_type = ReplicaType::MEMORY);
 
     /**
      * @brief Allocate one replica from the specified segment.
@@ -792,15 +784,6 @@ class SsdFreeRatioFirstAllocationStrategy final
         : local_ssd_(local_ssd) {}
 
     tl::expected<std::vector<Replica>, ErrorCode> Allocate(
-        const ScopedAllocatorAccess& placement, const size_t slice_length,
-        const size_t replica_num = 1,
-        const std::vector<std::string>& preferred_segments =
-            std::vector<std::string>(),
-        const std::set<std::string>& excluded_segments =
-            std::set<std::string>(),
-        const ReplicaType replica_type = ReplicaType::MEMORY) override;
-
-    tl::expected<std::vector<Replica>, ErrorCode> Allocate(
         const AllocatorManager& allocator_manager, const size_t slice_length,
         const size_t replica_num = 1,
         const std::vector<std::string>& preferred_segments =
@@ -824,6 +807,11 @@ class CxlAllocationStrategy : public AllocationStrategy {
         const std::set<std::string>& excluded_segments =
             std::set<std::string>(),
         const ReplicaType replica_type = ReplicaType::MEMORY) override {
+        if (replica_type == ReplicaType::NOF_SSD) {
+            return RandomAllocationStrategy().Allocate(
+                allocator_manager, slice_length, replica_num,
+                preferred_segments, excluded_segments, replica_type);
+        }
         if (slice_length == 0 || replica_num == 0) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }

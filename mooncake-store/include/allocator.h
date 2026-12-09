@@ -103,6 +103,7 @@ class SegmentLifetime {
 class AllocatedBuffer {
    public:
     friend class CachelibBufferAllocator;
+    friend class NoFZeroBaseCachelibAllocator;
     friend class OffsetBufferAllocator;
     // Forward declaration of the descriptor struct
     struct Descriptor;
@@ -306,7 +307,7 @@ class BufferAllocatorBase {
  * alive. It does not actually allocate memory - replicas constructed from
  * this allocator are invalid for actual I/O but preserve endpoint info.
  */
-class DummyBufferAllocator final : public BufferAllocatorBase {
+class DummyBufferAllocator : public BufferAllocatorBase {
    public:
     explicit DummyBufferAllocator(std::string segment_name,
                                   std::string transport_endpoint)
@@ -334,6 +335,34 @@ class DummyBufferAllocator final : public BufferAllocatorBase {
    private:
     std::string segment_name_;
     std::string transport_endpoint_;
+};
+
+// A standby segment has descriptors but cannot allocate until it remounts.
+// Failed/removed descriptors retain their transport identity without a charge.
+class StandbyBufferAllocator final
+    : public DummyBufferAllocator,
+      public std::enable_shared_from_this<StandbyBufferAllocator> {
+   public:
+    StandbyBufferAllocator(const std::string& name, const std::string& endpoint)
+        : DummyBufferAllocator(name, endpoint),
+          uncharged_(std::make_shared<DummyBufferAllocator>(name, endpoint)) {}
+
+    std::unique_ptr<AllocatedBuffer> Restore(
+        const AllocatedBuffer::Descriptor& descriptor, bool charged) {
+        if (!charged)
+            return std::make_unique<AllocatedBuffer>(uncharged_, descriptor);
+        auto buffer =
+            std::make_unique<AllocatedBuffer>(shared_from_this(), descriptor);
+        RecordAllocation(buffer->size());
+        return buffer;
+    }
+    void deallocate(AllocatedBuffer* buffer) override {
+        RecordDeallocation(buffer->size());
+    }
+    size_t size() const override { return GetUsageBytes(); }
+
+   private:
+    std::shared_ptr<DummyBufferAllocator> uncharged_;
 };
 
 /**
@@ -388,12 +417,13 @@ class CachelibBufferAllocator
         return kAllocatorUnknownFreeSpace;
     }
 
-   private:
+   protected:
     CachelibBufferAllocator(std::string segment_name, size_t base, size_t size,
                             std::string transport_endpoint,
                             std::string transport_protocol,
                             ReplicaType replica_type);
 
+   private:
     std::unique_ptr<AllocatedBuffer> adoptImportedBuffer(
         const LiveAllocation& allocation);
     // metadata

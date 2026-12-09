@@ -31,10 +31,13 @@ class LocalSSDMetricsView final {
     const LocalSsdManager& local_ssd_;
 };
 
+enum class ReplicaAllocationMode { BestEffort, Strict };
+
 struct ReplicaRequirements final {
     size_t size{0};
     size_t count{1};
     ReplicaType type{ReplicaType::MEMORY};
+    ReplicaAllocationMode mode{ReplicaAllocationMode::BestEffort};
 };
 
 struct PlacementConstraints final {

@@ -17,7 +17,6 @@
 
 #include "allocator.h"
 #include "local_ssd/manager.h"
-#include "segment.h"
 #include "types.h"
 
 namespace mooncake {
@@ -1162,16 +1161,14 @@ class SsdPlacementTestState {
         client_by_name.emplace(name, UUID{1, 100});
     }
 
-    ScopedAllocatorAccess GetPlacement() {
-        return ScopedAllocatorAccess(allocators, segments_by_host,
-                                     client_by_name, mutex);
+    AllocatorManager GetPlacement() const {
+        return allocators.Snapshot(&client_by_name);
     }
 
     AllocatorManager allocators;
     LocalSsdManager local_ssd;
 
    private:
-    HostSegmentIndex segments_by_host;
     std::unordered_map<std::string, UUID> client_by_name;
     std::shared_mutex mutex;
 };
@@ -1209,7 +1206,7 @@ TEST_F(AllocationStrategyTest, SsdFreeRatioFirstSnapshotPreservesOwnerRanking) {
     AllocatorManager snapshot;
     {
         auto placement = state.GetPlacement();
-        snapshot = placement.SnapshotAllocatorManager();
+        snapshot = std::move(placement);
     }
 
     SsdFreeRatioFirstAllocationStrategy strategy(state.local_ssd);

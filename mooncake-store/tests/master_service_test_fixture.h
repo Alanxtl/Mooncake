@@ -87,22 +87,21 @@ class MasterServiceTest : public ::testing::Test {
         return MasterServiceTestPeer(service).ProcessClientOffboardingJob(job);
     }
 
-    ErrorCode PrepareUnmountSegmentForTest(MasterService& service,
-                                           const UUID& segment_id,
-                                           size_t& metrics_dec_capacity) {
+    ErrorCode BeginUnmountForTest(MasterService& service,
+                                  const UUID& segment_id,
+                                  size_t& unmount_generation) {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
-        return access.PrepareUnmountSegment(segment_id, metrics_dec_capacity);
+            MasterServiceTestPeer::MemoryPool(service).AcquireWriteAccess();
+        return access.BeginUnmount(segment_id, unmount_generation);
     }
 
-    ErrorCode CommitUnmountSegmentForTest(MasterService& service,
-                                          const UUID& segment_id,
-                                          const UUID& client_id,
-                                          size_t metrics_dec_capacity) {
+    ErrorCode FinishUnmountForTest(MasterService& service,
+                                   const UUID& segment_id,
+                                   const UUID& client_id,
+                                   size_t unmount_generation) {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
-        return access.CommitUnmountSegment(segment_id, client_id,
-                                           metrics_dec_capacity);
+            MasterServiceTestPeer::MemoryPool(service).AcquireWriteAccess();
+        return access.FinishUnmount(segment_id, client_id, unmount_generation);
     }
 
     std::chrono::seconds ClientOffboardingRetryDelayForTest(

@@ -11,6 +11,7 @@ namespace mooncake {
 enum class RegionKind {
     HOST_MEMORY = 0,
     CXL,
+    NOF,
 };
 
 struct RegionResourceSpec {

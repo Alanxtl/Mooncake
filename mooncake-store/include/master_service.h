@@ -41,7 +41,8 @@
 #include "lease.h"
 #include "master_metric_manager.h"
 #include "mutex.h"
-#include "segment.h"
+#include "segment/pool_write_access.h"
+#include "segment/pool_read_access.h"
 #include "local_ssd/manager.h"
 #include "tenant/quota_policy.h"
 #include "types.h"
@@ -2142,9 +2143,9 @@ class MasterService {
 
     // Segment & LocalSSD management
     const OffloadConfig offload_config_;
-    SegmentManager segment_manager_;
+    SegmentPool memory_pool_;
     LocalSsdManager local_ssd_manager_;
-    NoFSegmentManager nof_segment_manager_;
+    SegmentPool nof_pool_;
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
     std::shared_ptr<AllocationStrategy> allocation_strategy_;
@@ -2288,7 +2289,7 @@ class MasterService {
     static bool IsDrainJobTerminal(JobStatus status);
     static bool DrainJobStopRequested(const DrainJob& job);
     tl::expected<void, ErrorCode> ValidateDrainRequestLocked(
-        ScopedSegmentAccess& segment_access,
+        SegmentPool::WriteAccess& segment_access,
         const CreateDrainJobRequest& request);
     tl::expected<UUID, ErrorCode> CreateMoveTaskInternal(
         const std::string& key, const TenantId& tenant_id,
@@ -2437,9 +2438,12 @@ class MasterService {
 
     // Guarded by master_state_mutex_.
     OrphanedSegments orphaned_segments_;
-    // Keeps the allocators behind restored NoF replicas alive. No remount
-    // adopts them, so they last until the next restore.
-    std::vector<std::shared_ptr<BufferAllocatorBase>> restored_nof_allocators_;
+    // Standby snapshots identify a namespace by endpoint. Hold its logical
+    // extents until a client supplies the namespace geometry on remount.
+    std::unordered_map<std::string, std::shared_ptr<StandbyBufferAllocator>>
+        restored_nof_allocators_;
+    ErrorCode MountRestoredNoFSegment(const NoFSegment& disk, const UUID& owner,
+                                      bool remount = false);
 
     struct RemountSegmentPlan {
         struct ReplicaTarget {
@@ -2451,6 +2455,7 @@ class MasterService {
         Segment segment;
         std::shared_ptr<BufferAllocatorBase> old_allocator;
         bool expects_orphan = false;
+        std::shared_ptr<SegmentAllocatorRegistration> cxl_registration;
         std::vector<ReplicaTarget> targets;
         std::vector<AllocatedBuffer::Descriptor> descriptors;
         // Declared before `buffers` so unwinding destroys buffers (returning
@@ -2458,13 +2463,20 @@ class MasterService {
         std::shared_ptr<BufferAllocatorBase> restored_allocator;
         std::vector<std::unique_ptr<AllocatedBuffer>> buffers;
     };
+    struct NoFRestorePlan {
+        UUID region_id;
+        RegionMountTxn transaction;
+        std::vector<RemountSegmentPlan::ReplicaTarget> targets;
+    };
+    tl::expected<NoFRestorePlan, ErrorCode> PrepareNoFRestore(const NoFSegment&,
+                                                              const UUID&);
+    ErrorCode CommitNoFRestore(NoFRestorePlan&);
     enum class RemountPrepareStatus {
         kAlreadyRemounted,
         kCommittedFastPath,
         kNeedsImport,
     };
-    static ErrorCode ImportRemountAllocator(RemountSegmentPlan& plan,
-                                            BufferAllocatorType allocator_type);
+    ErrorCode ImportRemountAllocator(RemountSegmentPlan& plan);
     // Phase 1 of ReMountSegment under shared master_state_mutex_: validates
     // segments, finishes immediately for already-remounted or non-orphan
     // clients, or populates `plans` with surviving standby descriptors for

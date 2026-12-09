@@ -1,4 +1,5 @@
-#include "segment.h"
+#include "segment/pool_write_access.h"
+#include "segment/pool_read_access.h"
 
 #include "master_metric_manager.h"
 
@@ -276,8 +277,8 @@ class BlockingAllocateOffsetBufferAllocator : public OffsetBufferAllocator {
         return OffsetBufferAllocator::allocate(size);
     }
 
-    std::binary_semaphore entered_{0};
-    std::binary_semaphore resume_{0};
+    std::counting_semaphore<64> entered_{0};
+    std::counting_semaphore<64> resume_{0};
 };
 
 }  // namespace
@@ -309,118 +310,54 @@ class SegmentTest : public ::testing::Test {
         google::ShutdownGoogleLogging();
     }
 
-    void ValidateMountedSegments(const SegmentManager& segment_manager,
+    void ValidateMountedSegments(const SegmentPool::WriteAccess& view,
                                  const std::vector<Segment>& segments,
                                  const std::vector<UUID>& client_ids) {
-        // validate client_segments_ and mounted_segments_
-        size_t total_num = 0;
-        for (const auto& it : segment_manager.client_segments_) {
-            total_num += it.second.size();
-        }
-        ASSERT_EQ(total_num, segments.size());
-        ASSERT_EQ(segment_manager.mounted_segments_.size(), segments.size());
-        for (size_t i = 0; i < client_ids.size(); i++) {
-            auto client_it =
-                segment_manager.client_segments_.find(client_ids[i]);
-            ASSERT_NE(client_it, segment_manager.client_segments_.end());
-            auto segment_it =
-                std::find(client_it->second.begin(), client_it->second.end(),
-                          segments[i].id);
-            ASSERT_NE(segment_it, client_it->second.end());
-            ASSERT_EQ(*segment_it, segments[i].id);
-
-            ASSERT_NE(segment_manager.mounted_segments_.find(segments[i].id),
-                      segment_manager.mounted_segments_.end());
-            MountedSegment seg =
-                segment_manager.mounted_segments_.at(segments[i].id);
-            ASSERT_EQ(seg.segment.id, segments[i].id);
-            ASSERT_EQ(seg.segment.name, segments[i].name);
-            ASSERT_EQ(seg.segment.size, segments[i].size);
-            ASSERT_EQ(seg.segment.base, segments[i].base);
-            ASSERT_EQ(seg.status, SegmentStatus::OK);
-            ASSERT_EQ(seg.buf_allocator->getSegmentName(), segments[i].name);
-            ASSERT_EQ(seg.buf_allocator->capacity(), segments[i].size);
-        }
-
-        // validate allocator manager
-        const auto& allocator_manager = segment_manager.allocator_manager_;
-
-        total_num = 0;
-        for (const auto& name : allocator_manager.getNames()) {
-            auto allocators = allocator_manager.getAllocators(name);
-            ASSERT_NE(allocators, nullptr);
-            total_num += allocators->size();
-        }
-        ASSERT_EQ(total_num, segments.size());
-
-        for (const auto& segment : segments) {
-            auto allocators = allocator_manager.getAllocators(segment.name);
-            ASSERT_NE(allocators, nullptr);
-
-            // validate allocator exist in allocator_manager
-            MountedSegment mounted_segment =
-                segment_manager.mounted_segments_.at(segment.id);
-            ASSERT_NE(std::find(allocators->begin(), allocators->end(),
-                                mounted_segment.allocator_registration),
-                      allocators->end());
+        ASSERT_EQ(view.Catalog().Regions().size(), segments.size());
+        for (size_t i = 0; i < segments.size(); ++i) {
+            auto r = view.Catalog().Find(segments[i].id);
+            ASSERT_NE(r, nullptr);
+            EXPECT_EQ(r->segment, segments[i]);
+            EXPECT_EQ(r->client_id, client_ids[i]);
+            EXPECT_EQ(r->status, SegmentStatus::OK);
+            auto allocator = view.GetAllocator(segments[i].id);
+            ASSERT_NE(allocator, nullptr);
+            EXPECT_EQ(allocator->capacity(), segments[i].size);
+            auto candidates = view.Placement().Find(
+                segments[i].name, AllocationCandidateKind::NATIVE);
+            ASSERT_NE(candidates, nullptr);
+            EXPECT_TRUE(
+                std::ranges::any_of(candidates->candidates, [&](const auto* c) {
+                    return c->allocator_handle() == allocator;
+                }));
         }
     }
 
-    void ValidateMountedSegment(const SegmentManager& segment_manager,
+    void ValidateMountedSegment(const SegmentPool::WriteAccess& view,
                                 const Segment segment, const UUID& client_id) {
         std::vector<Segment> segments;
         segments.push_back(segment);
         std::vector<UUID> client_ids;
         client_ids.push_back(client_id);
-        ValidateMountedSegments(segment_manager, segments, client_ids);
+        ValidateMountedSegments(view, segments, client_ids);
     }
 
-    bool HasAllocatorForSegment(const SegmentManager& segment_manager,
-                                const UUID& segment_id) {
-        const auto mounted_it =
-            segment_manager.mounted_segments_.find(segment_id);
-        if (mounted_it == segment_manager.mounted_segments_.end()) {
-            return false;
-        }
-
-        const auto& mounted_segment = mounted_it->second;
-        const auto* allocators =
-            segment_manager.allocator_manager_.getAllocators(
-                mounted_segment.segment.name);
-        if (allocators == nullptr) {
-            return false;
-        }
-
-        return std::find(allocators->begin(), allocators->end(),
-                         mounted_segment.allocator_registration) !=
-               allocators->end();
+    bool HasAllocatorForSegment(const SegmentPool::WriteAccess& view,
+                                const UUID& id) {
+        const auto* region = view.Catalog().Find(id);
+        if (!region) return false;
+        const auto* entry = view.Placement().Find(
+            region->segment.name, AllocationCandidateKind::NATIVE);
+        return entry &&
+               std::ranges::any_of(entry->candidates, [&](const auto* c) {
+                   return c->allocator_handle() == view.GetAllocator(id);
+               });
     }
-    void InstallSharedCxlAllocatorForTesting(
-        SegmentManager& segment_manager,
-        const std::shared_ptr<BufferAllocatorBase>& allocator,
-        const std::vector<Segment>& segments) {
-        if (segment_manager.cxl_global_allocator_ != allocator) {
-            allocator->AttachUsageTracker(segment_manager.usage_tracker_);
-            segment_manager.cxl_global_allocator_ = allocator;
-        }
-        for (const auto& segment : segments) {
-            segment_manager.mounted_segments_[segment.id] = {
-                segment, SegmentStatus::OK, allocator, nullptr};
-        }
+    auto HoldSegmentMutexForTesting(SegmentPool& pool) {
+        return pool.AcquireWriteAccess();
     }
-
-    std::unique_lock<std::shared_mutex> HoldSegmentMutexForTesting(
-        SegmentManager& segment_manager) {
-        return std::unique_lock<std::shared_mutex>(
-            segment_manager.segment_mutex_);
-    }
-
-    std::shared_ptr<BufferAllocatorBase> GetNoFAllocatorForTesting(
-        NoFSegmentManager& segment_manager, const UUID& segment_id) {
-        auto it = segment_manager.mounted_segments_.find(segment_id);
-        return it == segment_manager.mounted_segments_.end()
-                   ? nullptr
-                   : it->second.buf_allocator;
+    auto GetNoFAllocatorForTesting(SegmentPool& pool, const UUID& id) {
+        return pool.AcquireReadAccess().GetAllocator(id);
     }
 };
 
@@ -481,7 +418,7 @@ TEST_F(SegmentTest, ServingNameThresholdCountsNamesRatherThanFreeSpace) {
 
 // Mount Segment Operations Tests:
 TEST_F(SegmentTest, MountSegmentSuccess) {
-    SegmentManager segment_manager;
+    SegmentPool segment_manager;
     // Create a valid segment and client ID
     Segment segment;
     segment.id = generate_uuid();
@@ -492,16 +429,16 @@ TEST_F(SegmentTest, MountSegmentSuccess) {
     UUID client_id = generate_uuid();
 
     // Get segment access and attempt to mount
-    auto segment_access = segment_manager.getSegmentAccess();
+    auto segment_access = segment_manager.AcquireWriteAccess();
     ASSERT_EQ(segment_access.MountSegment(segment, SessionFor(client_id)),
               ErrorCode::OK);
 
     // Verify segment is properly mounted
-    ValidateMountedSegment(segment_manager, segment, client_id);
+    ValidateMountedSegment(segment_access, segment, client_id);
 }
 
 TEST_F(SegmentTest, MountAndRemountRequireOwnerSession) {
-    SegmentManager manager(BufferAllocatorType::OFFSET);
+    SegmentPool manager(BufferAllocatorType::OFFSET);
     Segment segment;
     segment.id = generate_uuid();
     segment.name = "session_owned_segment";
@@ -509,21 +446,21 @@ TEST_F(SegmentTest, MountAndRemountRequireOwnerSession) {
     segment.size = 64 * 1024 * 1024;
     const UUID owner = generate_uuid();
     auto session = SessionFor(owner);
-    auto access = manager.getSegmentAccess();
+    auto access = manager.AcquireWriteAccess();
 
     EXPECT_EQ(access.MountSegment(segment, nullptr), ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(access.ReMountSegment({segment}, nullptr),
               ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(access.MountSegment(segment, session), ErrorCode::OK);
-    ValidateMountedSegment(manager, segment, owner);
+    ValidateMountedSegment(access, segment, owner);
     EXPECT_EQ(access.ReMountSegment({segment}, SessionFor(generate_uuid())),
               ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(access.ReMountSegment({segment}, session), ErrorCode::OK);
-    ValidateMountedSegment(manager, segment, owner);
+    ValidateMountedSegment(access, segment, owner);
 }
 
 TEST_F(SegmentTest, MnnvlMountRequiresPhysicalIdentity) {
-    SegmentManager manager(BufferAllocatorType::OFFSET);
+    SegmentPool manager(BufferAllocatorType::OFFSET);
     const auto client_id = generate_uuid();
     Segment segment;
     segment.id = generate_uuid();
@@ -532,7 +469,7 @@ TEST_F(SegmentTest, MnnvlMountRequiresPhysicalIdentity) {
     segment.size = 16 * 1024 * 1024;
     segment.te_endpoint = "10.0.0.1:18060";
     segment.protocol = "mnnvl";
-    auto access = manager.getSegmentAccess();
+    auto access = manager.AcquireWriteAccess();
 
     // The client injects its operator identity on every MNNVL mount. The
     // master contract must reject mounts that arrive without a valid one,
@@ -547,11 +484,11 @@ TEST_F(SegmentTest, MnnvlMountRequiresPhysicalIdentity) {
         PhysicalPlacement{"fabric-a", "rack1", "tray1", 3, 0};
     EXPECT_EQ(access.MountSegment(segment, SessionFor(client_id)),
               ErrorCode::OK);
-    ValidateMountedSegment(manager, segment, client_id);
+    ValidateMountedSegment(access, segment, client_id);
 }
 
 TEST_F(SegmentTest, ReadableFabricIdentitySurvivesDrainAndUnmount) {
-    SegmentManager manager(BufferAllocatorType::OFFSET);
+    SegmentPool manager(BufferAllocatorType::OFFSET);
     const auto client_id = generate_uuid();
     Segment source;
     source.id = generate_uuid();
@@ -567,52 +504,51 @@ TEST_F(SegmentTest, ReadableFabricIdentitySurvivesDrainAndUnmount) {
     target.name = "target";
     target.base += source.size;
     {
-        auto access = manager.getSegmentAccess();
+        auto access = manager.AcquireWriteAccess();
         ASSERT_EQ(access.MountSegment(source, SessionFor(client_id)),
                   ErrorCode::OK);
         ASSERT_EQ(access.MountSegment(target, SessionFor(client_id)),
                   ErrorCode::OK);
         ASSERT_EQ(
-            access.SetSegmentStatusByName(source.name, SegmentStatus::DRAINING),
+            access.SetRegistrationStatus(source.name, SegmentStatus::DRAINING),
             ErrorCode::OK);
         EXPECT_TRUE(access.CanCopyWithinFabric(source.name, target.name));
         EXPECT_FALSE(access.IsSegmentAllocatable(source.name));
     }
-    auto check_snapshot = [&](SegmentManager& segments) {
-        auto access = segments.getAllocatorAccess();
-        auto snapshot = access.SnapshotAllocatorManager(source.name);
+    auto check_snapshot = [&](SegmentPool& segments) {
+        auto access = segments.AcquireReadAccess();
+        auto snapshot = access.SnapshotPlacement(source.name);
         EXPECT_EQ(snapshot.getAllocators(source.name), nullptr);
         EXPECT_EQ(snapshot.getNames(), (std::vector<std::string>{target.name}));
         EXPECT_TRUE(snapshot.CanCopyWithinFabric(source.name, target.name));
-        auto ordinary = access.SnapshotAllocatorManager();
+        auto ordinary = access.SnapshotPlacement();
         EXPECT_EQ(ordinary.GetSegmentMetadata(source.name), nullptr);
     };
     check_snapshot(manager);
 
     {
-        auto access = manager.getSegmentAccess();
-        ASSERT_EQ(access.PrepareGracefulUnmountSegment(source.id),
-                  ErrorCode::OK);
+        auto access = manager.AcquireWriteAccess();
+        ASSERT_TRUE(access.PrepareGracefulUnmount(
+            source.id, access.Catalog().Find(source.id)->client_id));
         EXPECT_TRUE(access.CanCopyWithinFabric(source.name, target.name));
     }
     check_snapshot(manager);
     {
-        auto access = manager.getSegmentAccess();
+        auto access = manager.AcquireWriteAccess();
         size_t capacity = 0;
-        ASSERT_EQ(access.PrepareUnmountSegment(source.id, capacity),
-                  ErrorCode::OK);
-        ASSERT_EQ(access.CommitUnmountSegment(source.id, client_id, capacity),
+        ASSERT_EQ(access.BeginUnmount(source.id, capacity), ErrorCode::OK);
+        ASSERT_EQ(access.FinishUnmount(source.id, client_id, capacity),
                   ErrorCode::OK);
         EXPECT_FALSE(access.CanCopyWithinFabric(source.name, target.name));
     }
-    auto access = manager.getAllocatorAccess();
-    auto removed = access.SnapshotAllocatorManager(source.name);
+    auto access = manager.AcquireReadAccess();
+    auto removed = access.SnapshotPlacement(source.name);
     EXPECT_EQ(removed.GetSegmentMetadata(source.name), nullptr);
     EXPECT_FALSE(removed.CanCopyWithinFabric(source.name, target.name));
 }
 
 TEST_F(SegmentTest, MemoryUsageSnapshotTracksMountedAllocatorState) {
-    SegmentManager segment_manager(BufferAllocatorType::OFFSET);
+    SegmentPool segment_manager(BufferAllocatorType::OFFSET);
     constexpr size_t kSegmentSize = 16 * 1024 * 1024;
     constexpr size_t kAllocationSize = 4 * 1024 * 1024;
 
@@ -625,7 +561,7 @@ TEST_F(SegmentTest, MemoryUsageSnapshotTracksMountedAllocatorState) {
 
     std::shared_ptr<BufferAllocatorBase> allocator;
     {
-        auto segment_access = segment_manager.getSegmentAccess();
+        auto segment_access = segment_manager.AcquireWriteAccess();
         ASSERT_EQ(segment_access.MountSegment(segment, SessionFor(client_id)),
                   ErrorCode::OK);
         allocator = segment_access.GetAllocator(segment.id);
@@ -648,9 +584,9 @@ TEST_F(SegmentTest, MemoryUsageSnapshotTracksMountedAllocatorState) {
     EXPECT_EQ(snapshot.segments.at(segment.name).capacity_bytes, kSegmentSize);
 
     {
-        auto segment_access = segment_manager.getSegmentAccess();
-        ASSERT_EQ(segment_access.SetSegmentStatusByName(
-                      segment.name, SegmentStatus::DRAINING),
+        auto segment_access = segment_manager.AcquireWriteAccess();
+        ASSERT_EQ(segment_access.SetRegistrationStatus(segment.name,
+                                                       SegmentStatus::DRAINING),
                   ErrorCode::OK);
     }
     snapshot = segment_manager.GetMemoryUsageSnapshot();
@@ -659,13 +595,12 @@ TEST_F(SegmentTest, MemoryUsageSnapshotTracksMountedAllocatorState) {
 
     buffer.reset();
     {
-        auto segment_access = segment_manager.getSegmentAccess();
-        size_t metrics_dec_capacity = 0;
-        ASSERT_EQ(segment_access.PrepareUnmountSegment(segment.id,
-                                                       metrics_dec_capacity),
+        auto segment_access = segment_manager.AcquireWriteAccess();
+        size_t unmount_generation = 0;
+        ASSERT_EQ(segment_access.BeginUnmount(segment.id, unmount_generation),
                   ErrorCode::OK);
-        ASSERT_EQ(segment_access.CommitUnmountSegment(segment.id, client_id,
-                                                      metrics_dec_capacity),
+        ASSERT_EQ(segment_access.FinishUnmount(segment.id, client_id,
+                                               unmount_generation),
                   ErrorCode::OK);
     }
     allocator.reset();
@@ -680,21 +615,21 @@ TEST_F(SegmentTest, MemoryUsageSnapshotTracksMountedAllocatorState) {
 }
 
 TEST_F(SegmentTest, AggregateMemoryUsageDoesNotTakeSegmentMutex) {
-    SegmentManager segment_manager(BufferAllocatorType::OFFSET);
-    auto segment_lock = HoldSegmentMutexForTesting(segment_manager);
+    SegmentPool segment_manager(BufferAllocatorType::OFFSET);
+    std::optional segment_lock{HoldSegmentMutexForTesting(segment_manager)};
     auto usage = std::async(std::launch::async, [&segment_manager] {
         return segment_manager.GetMemoryUsage();
     });
 
     const auto status = usage.wait_for(std::chrono::seconds(1));
-    segment_lock.unlock();
+    segment_lock.reset();
 
     ASSERT_EQ(status, std::future_status::ready);
     EXPECT_EQ(usage.get().capacity_bytes, 0u);
 }
 
 TEST_F(SegmentTest, AggregateUsageSurvivesConcurrentUnmountAndDeallocate) {
-    SegmentManager segment_manager(BufferAllocatorType::OFFSET);
+    SegmentPool segment_manager(BufferAllocatorType::OFFSET);
     constexpr size_t kSegmentSize = 16 * 1024 * 1024;
     constexpr size_t kAllocationSize = 4 * 1024 * 1024;
 
@@ -709,7 +644,7 @@ TEST_F(SegmentTest, AggregateUsageSurvivesConcurrentUnmountAndDeallocate) {
         segment.name, segment.base, segment.size, segment.te_endpoint,
         segment.protocol);
     {
-        auto segment_access = segment_manager.getSegmentAccess();
+        auto segment_access = segment_manager.AcquireWriteAccess();
         ASSERT_EQ(segment_access.MountSegment(segment, SessionFor(client_id)),
                   ErrorCode::OK);
         auto original = segment_access.GetAllocator(segment.id);
@@ -736,13 +671,12 @@ TEST_F(SegmentTest, AggregateUsageSurvivesConcurrentUnmountAndDeallocate) {
         ASSERT_TRUE(blocking->entered_.try_acquire_for(std::chrono::seconds(5)))
             << "deallocate did not enter BlockingOffsetBufferAllocator";
 
-        auto segment_access = segment_manager.getSegmentAccess();
-        size_t metrics_dec_capacity = 0;
-        ASSERT_EQ(segment_access.PrepareUnmountSegment(segment.id,
-                                                       metrics_dec_capacity),
+        auto segment_access = segment_manager.AcquireWriteAccess();
+        size_t unmount_generation = 0;
+        ASSERT_EQ(segment_access.BeginUnmount(segment.id, unmount_generation),
                   ErrorCode::OK);
-        ASSERT_EQ(segment_access.CommitUnmountSegment(segment.id, client_id,
-                                                      metrics_dec_capacity),
+        ASSERT_EQ(segment_access.FinishUnmount(segment.id, client_id,
+                                               unmount_generation),
                   ErrorCode::OK);
     }
     blocking.reset();
@@ -753,7 +687,7 @@ TEST_F(SegmentTest, AggregateUsageSurvivesConcurrentUnmountAndDeallocate) {
 }
 
 TEST_F(SegmentTest, AggregateMemoryUsageFollowsAllocatorReplacement) {
-    SegmentManager segment_manager(BufferAllocatorType::OFFSET);
+    SegmentPool segment_manager(BufferAllocatorType::OFFSET);
     constexpr size_t kSegmentSize = 16 * 1024 * 1024;
     constexpr size_t kOldAllocationSize = 4 * 1024 * 1024;
     constexpr size_t kRestoredAllocationSize = 8 * 1024 * 1024;
@@ -767,7 +701,7 @@ TEST_F(SegmentTest, AggregateMemoryUsageFollowsAllocatorReplacement) {
 
     std::shared_ptr<BufferAllocatorBase> old_allocator;
     {
-        auto segment_access = segment_manager.getSegmentAccess();
+        auto segment_access = segment_manager.AcquireWriteAccess();
         ASSERT_EQ(segment_access.MountSegment(segment, SessionFor(client_id)),
                   ErrorCode::OK);
         old_allocator = segment_access.GetAllocator(segment.id);
@@ -782,7 +716,7 @@ TEST_F(SegmentTest, AggregateMemoryUsageFollowsAllocatorReplacement) {
     auto restored_buffer = replacement->allocate(kRestoredAllocationSize);
     ASSERT_NE(restored_buffer, nullptr);
     {
-        auto segment_access = segment_manager.getSegmentAccess();
+        auto segment_access = segment_manager.AcquireWriteAccess();
         ASSERT_TRUE(segment_access.ReplaceAllocators(
             {{segment.id, old_allocator, replacement}}));
     }
@@ -798,13 +732,12 @@ TEST_F(SegmentTest, AggregateMemoryUsageFollowsAllocatorReplacement) {
 
     restored_buffer.reset();
     {
-        auto segment_access = segment_manager.getSegmentAccess();
-        size_t metrics_dec_capacity = 0;
-        ASSERT_EQ(segment_access.PrepareUnmountSegment(segment.id,
-                                                       metrics_dec_capacity),
+        auto segment_access = segment_manager.AcquireWriteAccess();
+        size_t unmount_generation = 0;
+        ASSERT_EQ(segment_access.BeginUnmount(segment.id, unmount_generation),
                   ErrorCode::OK);
-        ASSERT_EQ(segment_access.CommitUnmountSegment(segment.id, client_id,
-                                                      metrics_dec_capacity),
+        ASSERT_EQ(segment_access.FinishUnmount(segment.id, client_id,
+                                               unmount_generation),
                   ErrorCode::OK);
     }
     replacement.reset();
@@ -812,7 +745,7 @@ TEST_F(SegmentTest, AggregateMemoryUsageFollowsAllocatorReplacement) {
 }
 
 TEST_F(SegmentTest, ReplaceAllocatorsUpdatesMultipleSegmentsAtomically) {
-    SegmentManager segment_manager(BufferAllocatorType::OFFSET);
+    SegmentPool segment_manager(BufferAllocatorType::OFFSET);
     constexpr size_t kSegmentSize = 16 * 1024 * 1024;
     const UUID client_id = generate_uuid();
 
@@ -832,7 +765,7 @@ TEST_F(SegmentTest, ReplaceAllocatorsUpdatesMultipleSegmentsAtomically) {
     std::shared_ptr<BufferAllocatorBase> old_first;
     std::shared_ptr<BufferAllocatorBase> old_second;
     {
-        auto segment_access = segment_manager.getSegmentAccess();
+        auto segment_access = segment_manager.AcquireWriteAccess();
         ASSERT_EQ(segment_access.MountSegment(first, SessionFor(client_id)),
                   ErrorCode::OK);
         ASSERT_EQ(segment_access.MountSegment(second, SessionFor(client_id)),
@@ -842,8 +775,8 @@ TEST_F(SegmentTest, ReplaceAllocatorsUpdatesMultipleSegmentsAtomically) {
     }
     AllocatorManager old_snapshot;
     {
-        auto access = segment_manager.getAllocatorAccess();
-        old_snapshot = access.SnapshotAllocatorManager();
+        auto access = segment_manager.AcquireReadAccess();
+        old_snapshot = access.SnapshotPlacement();
     }
     const auto old_first_reg = old_snapshot.getAllocators(first.name)->front();
     const auto old_second_reg =
@@ -856,7 +789,7 @@ TEST_F(SegmentTest, ReplaceAllocatorsUpdatesMultipleSegmentsAtomically) {
         second.protocol);
 
     {
-        auto segment_access = segment_manager.getSegmentAccess();
+        auto segment_access = segment_manager.AcquireWriteAccess();
         // Duplicate target must be rejected with zero side effects on earlier
         // entries in the batch.
         EXPECT_FALSE(segment_access.ReplaceAllocators(
@@ -871,7 +804,7 @@ TEST_F(SegmentTest, ReplaceAllocatorsUpdatesMultipleSegmentsAtomically) {
     EXPECT_TRUE(old_second_reg->IsAllocatable());
 
     {
-        auto segment_access = segment_manager.getSegmentAccess();
+        auto segment_access = segment_manager.AcquireWriteAccess();
         ASSERT_TRUE(segment_access.ReplaceAllocators(
             {{first.id, old_first, next_first},
              {second.id, old_second, next_second}}));
@@ -884,8 +817,8 @@ TEST_F(SegmentTest, ReplaceAllocatorsUpdatesMultipleSegmentsAtomically) {
 
     AllocatorManager next_snapshot;
     {
-        auto access = segment_manager.getAllocatorAccess();
-        next_snapshot = access.SnapshotAllocatorManager();
+        auto access = segment_manager.AcquireReadAccess();
+        next_snapshot = access.SnapshotPlacement();
     }
     EXPECT_EQ(next_snapshot.getAllocators(first.name)->front()->GetAllocator(),
               next_first);
@@ -894,13 +827,14 @@ TEST_F(SegmentTest, ReplaceAllocatorsUpdatesMultipleSegmentsAtomically) {
 }
 
 TEST_F(SegmentTest, MemoryUsageSnapshotCountsSharedCxlAllocatorOnce) {
-    SegmentManager segment_manager(BufferAllocatorType::OFFSET,
-                                   /*enable_cxl=*/true);
     constexpr size_t kSegmentSize = 16 * 1024 * 1024;
     constexpr size_t kAllocationSize = 4 * 1024 * 1024;
     auto allocator = std::make_shared<OffsetBufferAllocator>(
         "cxl_pool", 0x200000000, kSegmentSize, "cxl_pool", "cxl");
-    InstallSharedCxlAllocatorForTesting(segment_manager, allocator, {});
+    RegionDriverRegistry drivers;
+    drivers.emplace(RegionKind::CXL,
+                    std::make_unique<CxlRegionDriver>(allocator));
+    SegmentPool segment_manager(std::move(drivers));
 
     auto buffer = allocator->allocate(kAllocationSize);
     ASSERT_NE(buffer, nullptr);
@@ -920,8 +854,13 @@ TEST_F(SegmentTest, MemoryUsageSnapshotCountsSharedCxlAllocatorOnce) {
     second.id = generate_uuid();
     second.name = "cxl_client_b";
     second.protocol = "cxl";
-    InstallSharedCxlAllocatorForTesting(segment_manager, allocator,
-                                        {first, second});
+    first.size = second.size = allocator->capacity();
+    {
+        auto topology = segment_manager.AcquireWriteAccess();
+        for (const auto& binding : {first, second})
+            ASSERT_EQ(topology.MountSegment(binding, UUID{1, 1}),
+                      ErrorCode::OK);
+    }
 
     snapshot = segment_manager.GetMemoryUsageSnapshot();
     usage = segment_manager.GetMemoryUsage();
@@ -935,7 +874,7 @@ TEST_F(SegmentTest, MemoryUsageSnapshotCountsSharedCxlAllocatorOnce) {
 }
 
 TEST_F(SegmentTest, NoFUsageSnapshotSurvivesMetricsReset) {
-    NoFSegmentManager segment_manager(BufferAllocatorType::OFFSET);
+    SegmentPool segment_manager(BufferAllocatorType::OFFSET);
     constexpr size_t kSegmentSize = 16 * 1024 * 1024;
     constexpr size_t kAllocationSize = 4 * 1024 * 1024;
 
@@ -948,7 +887,7 @@ TEST_F(SegmentTest, NoFUsageSnapshotSurvivesMetricsReset) {
     UUID client_id = generate_uuid();
 
     {
-        auto segment_access = segment_manager.getNoFSegmentAccess();
+        auto segment_access = segment_manager.AcquireWriteAccess();
         ASSERT_EQ(segment_access.MountSegment(segment, client_id),
                   ErrorCode::OK);
     }
@@ -957,8 +896,8 @@ TEST_F(SegmentTest, NoFUsageSnapshotSurvivesMetricsReset) {
     auto buffer = allocator->allocate(kAllocationSize);
     ASSERT_NE(buffer, nullptr);
 
-    auto snapshot = segment_manager.GetUsageSnapshot();
-    auto usage = segment_manager.GetUsage();
+    auto snapshot = segment_manager.GetMemoryUsageSnapshot();
+    auto usage = segment_manager.GetMemoryUsage();
     EXPECT_EQ(snapshot.used_bytes, kAllocationSize);
     EXPECT_EQ(snapshot.capacity_bytes, kSegmentSize);
     EXPECT_DOUBLE_EQ(snapshot.used_ratio(), 0.25);
@@ -972,8 +911,8 @@ TEST_F(SegmentTest, NoFUsageSnapshotSurvivesMetricsReset) {
     EXPECT_EQ(metrics.get_allocated_nof_size(), 0);
     EXPECT_EQ(metrics.get_total_nof_capacity(), 0);
 
-    snapshot = segment_manager.GetUsageSnapshot();
-    usage = segment_manager.GetUsage();
+    snapshot = segment_manager.GetMemoryUsageSnapshot();
+    usage = segment_manager.GetMemoryUsage();
     EXPECT_EQ(snapshot.used_bytes, kAllocationSize);
     EXPECT_EQ(snapshot.capacity_bytes, kSegmentSize);
     EXPECT_DOUBLE_EQ(snapshot.used_ratio(), 0.25);
@@ -987,18 +926,17 @@ TEST_F(SegmentTest, NoFUsageSnapshotSurvivesMetricsReset) {
     metrics.inc_total_nof_capacity("", kSegmentSize);
     buffer.reset();
     {
-        auto segment_access = segment_manager.getNoFSegmentAccess();
-        size_t metrics_dec_capacity = 0;
-        ASSERT_EQ(segment_access.PrepareUnmountSegment(segment.id,
-                                                       metrics_dec_capacity),
+        auto segment_access = segment_manager.AcquireWriteAccess();
+        size_t unmount_generation = 0;
+        ASSERT_EQ(segment_access.BeginUnmount(segment.id, unmount_generation),
                   ErrorCode::OK);
-        ASSERT_EQ(segment_access.CommitUnmountSegment(segment.id, client_id,
-                                                      metrics_dec_capacity),
+        ASSERT_EQ(segment_access.FinishUnmount(segment.id, client_id,
+                                               unmount_generation),
                   ErrorCode::OK);
     }
     allocator.reset();
-    EXPECT_EQ(segment_manager.GetUsage().used_bytes, 0u);
-    EXPECT_EQ(segment_manager.GetUsage().capacity_bytes, 0u);
+    EXPECT_EQ(segment_manager.GetMemoryUsage().used_bytes, 0u);
+    EXPECT_EQ(segment_manager.GetMemoryUsage().capacity_bytes, 0u);
 }
 
 // MountSegmentDuplicate Tests:
@@ -1006,7 +944,7 @@ TEST_F(SegmentTest, NoFUsageSnapshotSurvivesMetricsReset) {
 // SEGMENT_ALREADY_EXISTS.
 // 2. Different segment ids may share the client hostname as their name.
 TEST_F(SegmentTest, MountSegmentDuplicate) {
-    SegmentManager segment_manager;
+    SegmentPool segment_manager;
     // Create a valid segment and client ID
     Segment segment;
     segment.id = generate_uuid();
@@ -1017,19 +955,19 @@ TEST_F(SegmentTest, MountSegmentDuplicate) {
     UUID client_id = generate_uuid();
 
     // Get segment access and mount first time
-    auto segment_access = segment_manager.getSegmentAccess();
+    auto segment_access = segment_manager.AcquireWriteAccess();
     ASSERT_EQ(segment_access.MountSegment(segment, SessionFor(client_id)),
               ErrorCode::OK);
 
     // Verify first mount
-    ValidateMountedSegment(segment_manager, segment, client_id);
+    ValidateMountedSegment(segment_access, segment, client_id);
 
     // Test duplicate mount - mount the same segment again
     ASSERT_EQ(segment_access.MountSegment(segment, SessionFor(client_id)),
               ErrorCode::SEGMENT_ALREADY_EXISTS);
 
     // Verify state remains the same after duplicate mount
-    ValidateMountedSegment(segment_manager, segment, client_id);
+    ValidateMountedSegment(segment_access, segment, client_id);
 
     // Create a new segment with same name but different ID
     Segment segment2;
@@ -1043,16 +981,16 @@ TEST_F(SegmentTest, MountSegmentDuplicate) {
     ASSERT_EQ(segment_access.MountSegment(segment2, SessionFor(client_id)),
               ErrorCode::OK);
 
-    ValidateMountedSegments(segment_manager, {segment, segment2},
+    ValidateMountedSegments(segment_access, {segment, segment2},
                             {client_id, client_id});
 }
 
 // UnmountSegmentSuccess:
 // 1. Mount a segment and then unmount it. Unmount operation return success.
 // 2. Use ValidateMountedSegments function to validate the status of
-// SegmentManager.
+// SegmentPool.
 TEST_F(SegmentTest, UnmountSegmentSuccess) {
-    SegmentManager segment_manager;
+    SegmentPool segment_manager;
 
     // Create and mount a segment
     Segment segment;
@@ -1064,29 +1002,30 @@ TEST_F(SegmentTest, UnmountSegmentSuccess) {
     UUID client_id = generate_uuid();
 
     // Get segment access and mount
-    auto segment_access = segment_manager.getSegmentAccess();
+    auto segment_access = segment_manager.AcquireWriteAccess();
     ASSERT_EQ(segment_access.MountSegment(segment, SessionFor(client_id)),
               ErrorCode::OK);
 
     // Verify segment is mounted correctly
-    ValidateMountedSegment(segment_manager, segment, client_id);
+    ValidateMountedSegment(segment_access, segment, client_id);
 
     // Prepare unmount
-    size_t metrics_dec_capacity = 0;
-    ASSERT_EQ(
-        segment_access.PrepareUnmountSegment(segment.id, metrics_dec_capacity),
-        ErrorCode::OK);
-    ASSERT_EQ(metrics_dec_capacity, segment.size);
+    size_t unmount_generation = 0;
+    ASSERT_EQ(segment_access.BeginUnmount(segment.id, unmount_generation),
+              ErrorCode::OK);
+    ASSERT_EQ(unmount_generation,
+              segment_access.Catalog().Find(segment.id)->generation);
+    ASSERT_EQ(segment_manager.GetMemoryUsage().capacity_bytes, segment.size);
 
     // Commit unmount
-    ASSERT_EQ(segment_access.CommitUnmountSegment(segment.id, client_id,
-                                                  metrics_dec_capacity),
-              ErrorCode::OK);
+    ASSERT_EQ(
+        segment_access.FinishUnmount(segment.id, client_id, unmount_generation),
+        ErrorCode::OK);
 
     // Verify segment is unmounted correctly
     std::vector<Segment> empty_segment_vec;
     std::vector<UUID> empty_client_ids_vec;
-    ValidateMountedSegments(segment_manager, empty_segment_vec,
+    ValidateMountedSegments(segment_access, empty_segment_vec,
                             empty_client_ids_vec);
 }
 
@@ -1094,9 +1033,9 @@ TEST_F(SegmentTest, UnmountSegmentSuccess) {
 // 1. Mount a segment and then unmount it twice. The second unmount operation
 // returns SEGMENT_NOT_FOUND.
 // 2. Only use ValidateMountedSegments function to validate the status of
-// SegmentManager. Do not use other interfaces for validation.
+// SegmentPool. Do not use other interfaces for validation.
 TEST_F(SegmentTest, UnmountSegmentDuplicate) {
-    SegmentManager segment_manager;
+    SegmentPool segment_manager;
 
     // Create and mount a segment
     Segment segment;
@@ -1108,41 +1047,39 @@ TEST_F(SegmentTest, UnmountSegmentDuplicate) {
     UUID client_id = generate_uuid();
 
     // Get segment access and mount
-    auto segment_access = segment_manager.getSegmentAccess();
+    auto segment_access = segment_manager.AcquireWriteAccess();
     ASSERT_EQ(segment_access.MountSegment(segment, SessionFor(client_id)),
               ErrorCode::OK);
 
     // Verify initial mounted state
-    ValidateMountedSegment(segment_manager, segment, client_id);
+    ValidateMountedSegment(segment_access, segment, client_id);
 
     // First unmount
-    size_t metrics_dec_capacity = 0;
-    ASSERT_EQ(
-        segment_access.PrepareUnmountSegment(segment.id, metrics_dec_capacity),
-        ErrorCode::OK);
-    ASSERT_EQ(segment_access.CommitUnmountSegment(segment.id, client_id,
-                                                  metrics_dec_capacity),
+    size_t unmount_generation = 0;
+    ASSERT_EQ(segment_access.BeginUnmount(segment.id, unmount_generation),
               ErrorCode::OK);
+    ASSERT_EQ(
+        segment_access.FinishUnmount(segment.id, client_id, unmount_generation),
+        ErrorCode::OK);
 
     // Verify segment is unmounted after first unmount
     std::vector<Segment> empty_segment_vec;
     std::vector<UUID> empty_client_ids_vec;
-    ValidateMountedSegments(segment_manager, empty_segment_vec,
+    ValidateMountedSegments(segment_access, empty_segment_vec,
                             empty_client_ids_vec);
 
     // Second unmount attempt
-    metrics_dec_capacity = 0;
-    ASSERT_EQ(
-        segment_access.PrepareUnmountSegment(segment.id, metrics_dec_capacity),
-        ErrorCode::SEGMENT_NOT_FOUND);
+    unmount_generation = 0;
+    ASSERT_EQ(segment_access.BeginUnmount(segment.id, unmount_generation),
+              ErrorCode::SEGMENT_NOT_FOUND);
 
     // Verify segment remains unmounted after second unmount
-    ValidateMountedSegments(segment_manager, empty_segment_vec,
+    ValidateMountedSegments(segment_access, empty_segment_vec,
                             empty_client_ids_vec);
 }
 
 TEST_F(SegmentTest, SegmentLifecycleStatusControlsAllocation) {
-    SegmentManager segment_manager;
+    SegmentPool segment_manager;
 
     Segment segment;
     segment.id = generate_uuid();
@@ -1152,7 +1089,7 @@ TEST_F(SegmentTest, SegmentLifecycleStatusControlsAllocation) {
 
     UUID client_id = generate_uuid();
 
-    auto segment_access = segment_manager.getSegmentAccess();
+    auto segment_access = segment_manager.AcquireWriteAccess();
     ASSERT_EQ(segment_access.MountSegment(segment, SessionFor(client_id)),
               ErrorCode::OK);
 
@@ -1161,38 +1098,38 @@ TEST_F(SegmentTest, SegmentLifecycleStatusControlsAllocation) {
               ErrorCode::OK);
     EXPECT_EQ(status, SegmentStatus::OK);
     EXPECT_TRUE(segment_access.IsSegmentAllocatable(segment.name));
-    EXPECT_TRUE(HasAllocatorForSegment(segment_manager, segment.id));
+    EXPECT_TRUE(HasAllocatorForSegment(segment_access, segment.id));
 
-    ASSERT_EQ(segment_access.SetSegmentStatusByName(segment.name,
-                                                    SegmentStatus::DRAINING),
+    ASSERT_EQ(segment_access.SetRegistrationStatus(segment.name,
+                                                   SegmentStatus::DRAINING),
               ErrorCode::OK);
     ASSERT_EQ(segment_access.GetSegmentStatusByName(segment.name, status),
               ErrorCode::OK);
     EXPECT_EQ(status, SegmentStatus::DRAINING);
     EXPECT_FALSE(segment_access.IsSegmentAllocatable(segment.name));
-    EXPECT_FALSE(HasAllocatorForSegment(segment_manager, segment.id));
+    EXPECT_FALSE(HasAllocatorForSegment(segment_access, segment.id));
 
-    ASSERT_EQ(segment_access.SetSegmentStatusByName(segment.name,
-                                                    SegmentStatus::DRAINED),
+    ASSERT_EQ(segment_access.SetRegistrationStatus(segment.name,
+                                                   SegmentStatus::DRAINED),
               ErrorCode::OK);
     ASSERT_EQ(segment_access.GetSegmentStatusByName(segment.name, status),
               ErrorCode::OK);
     EXPECT_EQ(status, SegmentStatus::DRAINED);
     EXPECT_FALSE(segment_access.IsSegmentAllocatable(segment.name));
-    EXPECT_FALSE(HasAllocatorForSegment(segment_manager, segment.id));
+    EXPECT_FALSE(HasAllocatorForSegment(segment_access, segment.id));
 
     ASSERT_EQ(
-        segment_access.SetSegmentStatusByName(segment.name, SegmentStatus::OK),
+        segment_access.SetRegistrationStatus(segment.name, SegmentStatus::OK),
         ErrorCode::OK);
     ASSERT_EQ(segment_access.GetSegmentStatusByName(segment.name, status),
               ErrorCode::OK);
     EXPECT_EQ(status, SegmentStatus::OK);
     EXPECT_TRUE(segment_access.IsSegmentAllocatable(segment.name));
-    EXPECT_TRUE(HasAllocatorForSegment(segment_manager, segment.id));
+    EXPECT_TRUE(HasAllocatorForSegment(segment_access, segment.id));
 }
 
 TEST_F(SegmentTest, MountRejectsClosedEarlierRegistrationOfSameName) {
-    SegmentManager segment_manager;
+    SegmentPool segment_manager;
     Segment first;
     first.id = generate_uuid();
     first.name = "shared_segment";
@@ -1208,34 +1145,33 @@ TEST_F(SegmentTest, MountRejectsClosedEarlierRegistrationOfSameName) {
 
     const auto client_id = generate_uuid();
     auto session = SessionFor(client_id);
-    auto segments = segment_manager.getSegmentAccess();
+    auto segments = segment_manager.AcquireWriteAccess();
     ASSERT_EQ(segments.MountSegment(first, session), ErrorCode::OK);
     ASSERT_EQ(segments.MountSegment(second, session), ErrorCode::OK);
     for (auto status : {SegmentStatus::DRAINING, SegmentStatus::DRAINED}) {
         segments.SetDrainSourceStatus(first.name, status);
         // The indexed registration is open, while the earlier one is closed.
-        ASSERT_EQ(
-            segments.SetSegmentStatusByName(first.name, SegmentStatus::OK),
-            ErrorCode::OK);
+        ASSERT_EQ(segments.SetRegistrationStatus(first.name, SegmentStatus::OK),
+                  ErrorCode::OK);
         EXPECT_EQ(segments.MountSegment(replacement, session),
                   ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
     size_t capacity = 0;
-    ASSERT_EQ(segments.PrepareUnmountSegment(first.id, capacity),
-              ErrorCode::OK);
+    ASSERT_EQ(segments.BeginUnmount(first.id, capacity), ErrorCode::OK);
     EXPECT_EQ(segments.MountSegment(replacement, session),
               ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    ASSERT_EQ(segments.CommitUnmountSegment(first.id, client_id, capacity),
+    ASSERT_EQ(segments.FinishUnmount(first.id, client_id, capacity),
               ErrorCode::OK);
-    ASSERT_EQ(segments.PrepareGracefulUnmountSegment(second.id), ErrorCode::OK);
+    ASSERT_TRUE(segments.PrepareGracefulUnmount(
+        second.id, segments.Catalog().Find(second.id)->client_id));
     EXPECT_EQ(segments.MountSegment(replacement, session), ErrorCode::OK);
     EXPECT_TRUE(segments.IsSegmentAllocatable(replacement.name));
 }
 
 TEST_F(SegmentTest,
        GracefulUnmountStopsDetachedAllocationButKeepsExistingBuffers) {
-    SegmentManager segment_manager;
+    SegmentPool segment_manager;
     Segment segment;
     segment.id = generate_uuid();
     segment.name = "graceful_snapshot_segment";
@@ -1245,15 +1181,15 @@ TEST_F(SegmentTest,
     const UUID client_id = generate_uuid();
 
     {
-        auto segment_access = segment_manager.getSegmentAccess();
+        auto segment_access = segment_manager.AcquireWriteAccess();
         ASSERT_EQ(segment_access.MountSegment(segment, SessionFor(client_id)),
                   ErrorCode::OK);
     }
 
     AllocatorManager snapshot;
     {
-        auto allocator_access = segment_manager.getAllocatorAccess();
-        snapshot = allocator_access.SnapshotAllocatorManager();
+        auto allocator_access = segment_manager.AcquireReadAccess();
+        snapshot = allocator_access.SnapshotPlacement();
     }
     auto registrations = snapshot.getAllocators(segment.name);
     ASSERT_NE(registrations, nullptr);
@@ -1264,9 +1200,9 @@ TEST_F(SegmentTest,
     EXPECT_TRUE(snapshot.hasEnoughServingNames(1));
 
     {
-        auto segment_access = segment_manager.getSegmentAccess();
-        ASSERT_EQ(segment_access.PrepareGracefulUnmountSegment(segment.id),
-                  ErrorCode::OK);
+        auto segment_access = segment_manager.AcquireWriteAccess();
+        ASSERT_TRUE(segment_access.PrepareGracefulUnmount(
+            segment.id, segment_access.Catalog().Find(segment.id)->client_id));
     }
 
     RandomAllocationStrategy strategy;
@@ -1276,15 +1212,14 @@ TEST_F(SegmentTest,
     EXPECT_EQ(allocation.error(), ErrorCode::NO_AVAILABLE_HANDLE);
     EXPECT_TRUE(existing_buffer->isAvailable());
 
-    size_t metrics_dec_capacity = 0;
+    size_t unmount_generation = 0;
     {
-        auto segment_access = segment_manager.getSegmentAccess();
-        ASSERT_EQ(segment_access.PrepareUnmountSegment(segment.id,
-                                                       metrics_dec_capacity),
+        auto segment_access = segment_manager.AcquireWriteAccess();
+        ASSERT_EQ(segment_access.BeginUnmount(segment.id, unmount_generation),
                   ErrorCode::OK);
         EXPECT_FALSE(existing_buffer->isAvailable());
-        ASSERT_EQ(segment_access.CommitUnmountSegment(segment.id, client_id,
-                                                      metrics_dec_capacity),
+        ASSERT_EQ(segment_access.FinishUnmount(segment.id, client_id,
+                                               unmount_generation),
                   ErrorCode::OK);
     }
     EXPECT_FALSE(existing_buffer->isAvailable());
@@ -1316,7 +1251,7 @@ TEST_F(SegmentTest, BufferLifetimeRetainsClientSessionWithoutRegistration) {
 }
 
 TEST_F(SegmentTest, MountedLifetimeTracksSessionServingAndIdempotentRebind) {
-    SegmentManager manager(BufferAllocatorType::OFFSET);
+    SegmentPool manager(BufferAllocatorType::OFFSET);
     Segment segment;
     segment.id = generate_uuid();
     segment.name = "mounted_session_lifetime";
@@ -1325,21 +1260,21 @@ TEST_F(SegmentTest, MountedLifetimeTracksSessionServingAndIdempotentRebind) {
     segment.te_endpoint = "mounted_session_endpoint";
     const UUID owner = generate_uuid();
     {
-        auto access = manager.getSegmentAccess();
+        auto access = manager.AcquireWriteAccess();
         ASSERT_EQ(access.MountSegment(segment, SessionFor(owner)),
                   ErrorCode::OK);
     }
     AllocatorManager snapshot;
     {
-        auto access = manager.getAllocatorAccess();
-        snapshot = access.SnapshotAllocatorManager();
+        auto access = manager.AcquireReadAccess();
+        snapshot = access.SnapshotPlacement();
     }
     auto registration = snapshot.getAllocators(segment.name)->front();
     auto buffer = registration->Allocate(1024);
     ASSERT_TRUE(buffer);
     EXPECT_EQ(buffer->getClientSession(), SessionFor(owner));
     {
-        auto access = manager.getSegmentAccess();
+        auto access = manager.AcquireWriteAccess();
         // Rebinding the same session must not invalidate existing buffers.
         access.BindClientSession(SessionFor(owner));
     }
@@ -1373,7 +1308,7 @@ TEST_F(SegmentTest, MountedLifetimeTracksSessionServingAndIdempotentRebind) {
 }
 
 TEST_F(SegmentTest, ReplacingSessionDoesNotReparentOldBuffersOrUndoDraining) {
-    SegmentManager manager(BufferAllocatorType::OFFSET);
+    SegmentPool manager(BufferAllocatorType::OFFSET);
     Segment segment;
     segment.id = generate_uuid();
     segment.name = "session_incarnation_lifetime";
@@ -1382,13 +1317,13 @@ TEST_F(SegmentTest, ReplacingSessionDoesNotReparentOldBuffersOrUndoDraining) {
     segment.te_endpoint = "session_incarnation_endpoint";
     const UUID owner = generate_uuid();
     {
-        auto access = manager.getSegmentAccess();
+        auto access = manager.AcquireWriteAccess();
         ASSERT_EQ(access.MountSegment(segment, SessionFor(owner)),
                   ErrorCode::OK);
     }
     const auto snapshot_registration = [&] {
-        auto access = manager.getAllocatorAccess();
-        auto snapshot = access.SnapshotAllocatorManager();
+        auto access = manager.AcquireReadAccess();
+        auto snapshot = access.SnapshotPlacement();
         const auto* registrations = snapshot.getAllocators(segment.name);
         return registrations && !registrations->empty() ? registrations->front()
                                                         : nullptr;
@@ -1400,7 +1335,7 @@ TEST_F(SegmentTest, ReplacingSessionDoesNotReparentOldBuffersOrUndoDraining) {
     auto replacement = std::make_shared<ClientLivenessRecord>(
         owner, ClientLivenessRecord::Clock::now());
     {
-        auto access = manager.getSegmentAccess();
+        auto access = manager.AcquireWriteAccess();
         access.BindClientSession(replacement);
     }
     EXPECT_EQ(old_buffer->getClientSession(), SessionFor(owner));
@@ -1416,10 +1351,10 @@ TEST_F(SegmentTest, ReplacingSessionDoesNotReparentOldBuffersOrUndoDraining) {
     auto third = std::make_shared<ClientLivenessRecord>(
         owner, ClientLivenessRecord::Clock::now());
     {
-        auto access = manager.getSegmentAccess();
-        ASSERT_EQ(access.SetSegmentStatusByName(segment.name,
-                                                SegmentStatus::DRAINING),
-                  ErrorCode::OK);
+        auto access = manager.AcquireWriteAccess();
+        ASSERT_EQ(
+            access.SetRegistrationStatus(segment.name, SegmentStatus::DRAINING),
+            ErrorCode::OK);
         EXPECT_TRUE(new_buffer->isAvailable());
         access.BindClientSession(third);
         EXPECT_FALSE(access.IsSegmentAllocatable(segment.name));
@@ -1429,10 +1364,9 @@ TEST_F(SegmentTest, ReplacingSessionDoesNotReparentOldBuffersOrUndoDraining) {
     EXPECT_FALSE(new_buffer->isAvailable());
     EXPECT_EQ(new_buffer->getClientSession(), replacement);
     {
-        auto access = manager.getSegmentAccess();
-        ASSERT_EQ(
-            access.SetSegmentStatusByName(segment.name, SegmentStatus::OK),
-            ErrorCode::OK);
+        auto access = manager.AcquireWriteAccess();
+        ASSERT_EQ(access.SetRegistrationStatus(segment.name, SegmentStatus::OK),
+                  ErrorCode::OK);
     }
     auto third_registration = snapshot_registration();
     ASSERT_NE(third_registration, nullptr);
@@ -1446,7 +1380,7 @@ TEST_F(SegmentTest, ReplacingSessionDoesNotReparentOldBuffersOrUndoDraining) {
 }
 
 TEST_F(SegmentTest, DetachedAllocationRejectsReplacedSessionLifetime) {
-    SegmentManager manager(BufferAllocatorType::OFFSET);
+    SegmentPool manager(BufferAllocatorType::OFFSET);
     Segment segment;
     segment.id = generate_uuid();
     segment.name = "allocation_session_replacement";
@@ -1458,7 +1392,7 @@ TEST_F(SegmentTest, DetachedAllocationRejectsReplacedSessionLifetime) {
         segment.name, segment.base, segment.size, segment.te_endpoint,
         segment.protocol);
     {
-        auto access = manager.getSegmentAccess();
+        auto access = manager.AcquireWriteAccess();
         ASSERT_EQ(access.MountSegment(segment, SessionFor(owner)),
                   ErrorCode::OK);
         ASSERT_TRUE(access.ReplaceAllocators(
@@ -1466,8 +1400,8 @@ TEST_F(SegmentTest, DetachedAllocationRejectsReplacedSessionLifetime) {
     }
     AllocatorManager snapshot;
     {
-        auto access = manager.getAllocatorAccess();
-        snapshot = access.SnapshotAllocatorManager();
+        auto access = manager.AcquireReadAccess();
+        snapshot = access.SnapshotPlacement();
     }
     auto registration = snapshot.getAllocators(segment.name)->front();
     auto allocation = std::async(std::launch::async,
@@ -1475,7 +1409,7 @@ TEST_F(SegmentTest, DetachedAllocationRejectsReplacedSessionLifetime) {
     const bool entered =
         blocking->entered_.try_acquire_for(std::chrono::seconds(5));
     if (entered) {
-        auto access = manager.getSegmentAccess();
+        auto access = manager.AcquireWriteAccess();
         access.BindClientSession(std::make_shared<ClientLivenessRecord>(
             owner, ClientLivenessRecord::Clock::now()));
     }
@@ -1485,8 +1419,8 @@ TEST_F(SegmentTest, DetachedAllocationRejectsReplacedSessionLifetime) {
     EXPECT_FALSE(registration->IsAllocatable());
     AllocatorManager next_snapshot;
     {
-        auto access = manager.getAllocatorAccess();
-        next_snapshot = access.SnapshotAllocatorManager();
+        auto access = manager.AcquireReadAccess();
+        next_snapshot = access.SnapshotPlacement();
     }
     auto next_registration = next_snapshot.getAllocators(segment.name)->front();
     EXPECT_NE(next_registration, registration);
@@ -1496,7 +1430,7 @@ TEST_F(SegmentTest, DetachedAllocationRejectsReplacedSessionLifetime) {
 }
 
 TEST_F(SegmentTest, HostOrderedSegmentsTracksMountStatusAndUnmount) {
-    SegmentManager segment_manager;
+    SegmentPool segment_manager;
 
     Segment segment0;
     segment0.id = generate_uuid();
@@ -1515,7 +1449,7 @@ TEST_F(SegmentTest, HostOrderedSegmentsTracksMountStatusAndUnmount) {
     UUID client_id = generate_uuid();
 
     {
-        auto segment_access = segment_manager.getSegmentAccess();
+        auto segment_access = segment_manager.AcquireWriteAccess();
         ASSERT_EQ(segment_access.MountSegment(segment0, SessionFor(client_id)),
                   ErrorCode::OK);
         ASSERT_EQ(segment_access.MountSegment(segment1, SessionFor(client_id)),
@@ -1523,7 +1457,7 @@ TEST_F(SegmentTest, HostOrderedSegmentsTracksMountStatusAndUnmount) {
     }
 
     {
-        auto allocator_access = segment_manager.getAllocatorAccess();
+        auto allocator_access = segment_manager.AcquireReadAccess();
         auto ordered =
             allocator_access.GetHostOrderedSegments("host1", "test_key");
         ASSERT_GE(ordered.size(), 2u);
@@ -1531,14 +1465,14 @@ TEST_F(SegmentTest, HostOrderedSegmentsTracksMountStatusAndUnmount) {
     }
 
     {
-        auto segment_access = segment_manager.getSegmentAccess();
-        ASSERT_EQ(segment_access.SetSegmentStatusByName(
-                      segment1.name, SegmentStatus::DRAINING),
+        auto segment_access = segment_manager.AcquireWriteAccess();
+        ASSERT_EQ(segment_access.SetRegistrationStatus(segment1.name,
+                                                       SegmentStatus::DRAINING),
                   ErrorCode::OK);
     }
 
     {
-        auto allocator_access = segment_manager.getAllocatorAccess();
+        auto allocator_access = segment_manager.AcquireReadAccess();
         auto ordered =
             allocator_access.GetHostOrderedSegments("host1", "test_key");
         ASSERT_EQ(ordered.size(), 1u);
@@ -1546,21 +1480,20 @@ TEST_F(SegmentTest, HostOrderedSegmentsTracksMountStatusAndUnmount) {
     }
 
     {
-        auto segment_access = segment_manager.getSegmentAccess();
-        ASSERT_EQ(segment_access.SetSegmentStatusByName(segment1.name,
-                                                        SegmentStatus::OK),
+        auto segment_access = segment_manager.AcquireWriteAccess();
+        ASSERT_EQ(segment_access.SetRegistrationStatus(segment1.name,
+                                                       SegmentStatus::OK),
                   ErrorCode::OK);
-        size_t metrics_dec_capacity = 0;
-        ASSERT_EQ(segment_access.PrepareUnmountSegment(segment1.id,
-                                                       metrics_dec_capacity),
+        size_t unmount_generation = 0;
+        ASSERT_EQ(segment_access.BeginUnmount(segment1.id, unmount_generation),
                   ErrorCode::OK);
-        ASSERT_EQ(segment_access.CommitUnmountSegment(segment1.id, client_id,
-                                                      metrics_dec_capacity),
+        ASSERT_EQ(segment_access.FinishUnmount(segment1.id, client_id,
+                                               unmount_generation),
                   ErrorCode::OK);
     }
 
     {
-        auto allocator_access = segment_manager.getAllocatorAccess();
+        auto allocator_access = segment_manager.AcquireReadAccess();
         auto ordered =
             allocator_access.GetHostOrderedSegments("host1", "test_key");
         ASSERT_EQ(ordered.size(), 1u);
@@ -1568,8 +1501,56 @@ TEST_F(SegmentTest, HostOrderedSegmentsTracksMountStatusAndUnmount) {
     }
 }
 
+TEST_F(SegmentTest, GracefulFenceRejectsInflightAllocationBeforeFinalUnmount) {
+    SegmentPool pool(BufferAllocatorType::OFFSET);
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = segment.te_endpoint = "fenced";
+    segment.base = DEFAULT_CXL_BASE;
+    segment.size = 64 * 1024 * 1024;
+    const auto owner = generate_uuid();
+    auto blocking = std::make_shared<BlockingAllocateOffsetBufferAllocator>(
+        segment.name, segment.base, segment.size, segment.te_endpoint,
+        segment.protocol);
+    ASSERT_EQ(pool.AcquireWriteAccess().MountSegment(segment, SessionFor(owner),
+                                                     blocking),
+              ErrorCode::OK);
+    auto snapshot = pool.AcquireReadAccess().SnapshotPlacement();
+    auto registration = snapshot.getAllocators(segment.name)->front();
+    blocking->resume_.release();
+    auto live = registration->Allocate(4096);
+    blocking->entered_.acquire();
+    ASSERT_TRUE(live);
+    constexpr size_t workers = 16;
+    std::vector<std::future<std::unique_ptr<AllocatedBuffer>>> allocations;
+    for (size_t i = 0; i < workers; ++i)
+        allocations.push_back(std::async(
+            std::launch::async, [&] { return registration->Allocate(4096); }));
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    size_t entered = 0;
+    while (entered < workers && blocking->entered_.try_acquire_until(deadline))
+        ++entered;
+    auto graceful =
+        pool.AcquireWriteAccess().PrepareGracefulUnmount(segment.id, owner);
+    blocking->resume_.release(workers);
+    ASSERT_EQ(entered, workers);
+    ASSERT_TRUE(graceful);
+    for (auto& allocation : allocations) EXPECT_EQ(allocation.get(), nullptr);
+    EXPECT_EQ(registration->Allocate(4096), nullptr);
+    EXPECT_TRUE(live->isAllocatorValid());
+    EXPECT_EQ(blocking->size(), 4096u);
+    {
+        auto topology = pool.AcquireWriteAccess();
+        EXPECT_EQ(std::move(*graceful).Finalize(topology), ErrorCode::OK);
+    }
+    EXPECT_FALSE(live->isAllocatorValid());
+    live.reset();
+    EXPECT_EQ(blocking->size(), 0u);
+}
+
 TEST_F(SegmentTest, DetachedAllocationDoesNotBlockLivenessTransition) {
-    SegmentManager segment_manager(BufferAllocatorType::OFFSET);
+    SegmentPool segment_manager(BufferAllocatorType::OFFSET);
     Segment segment;
     segment.id = generate_uuid();
     segment.name = "allocation_liveness_transition_segment";
@@ -1583,7 +1564,7 @@ TEST_F(SegmentTest, DetachedAllocationDoesNotBlockLivenessTransition) {
         segment.protocol);
     AllocatorManager snapshot;
     {
-        auto segment_access = segment_manager.getSegmentAccess();
+        auto segment_access = segment_manager.AcquireWriteAccess();
         ASSERT_EQ(segment_access.MountSegment(segment, SessionFor(client_id)),
                   ErrorCode::OK);
         auto original = segment_access.GetAllocator(segment.id);
@@ -1591,8 +1572,8 @@ TEST_F(SegmentTest, DetachedAllocationDoesNotBlockLivenessTransition) {
             {{segment.id, original, blocking}}));
     }
     {
-        auto allocator_access = segment_manager.getAllocatorAccess();
-        snapshot = allocator_access.SnapshotAllocatorManager();
+        auto allocator_access = segment_manager.AcquireReadAccess();
+        snapshot = allocator_access.SnapshotPlacement();
     }
     const auto* registrations = snapshot.getAllocators(segment.name);
     ASSERT_NE(registrations, nullptr);
@@ -1623,7 +1604,7 @@ TEST_F(SegmentTest, DetachedAllocationDoesNotBlockLivenessTransition) {
 }
 
 TEST_F(SegmentTest, SharedNameIndexesSurviveReverseUnmountOrder) {
-    SegmentManager segment_manager;
+    SegmentPool segment_manager;
 
     Segment segment0;
     segment0.id = generate_uuid();
@@ -1641,7 +1622,7 @@ TEST_F(SegmentTest, SharedNameIndexesSurviveReverseUnmountOrder) {
 
     UUID client_id = generate_uuid();
     {
-        auto segment_access = segment_manager.getSegmentAccess();
+        auto segment_access = segment_manager.AcquireWriteAccess();
         ASSERT_EQ(segment_access.MountSegment(segment0, SessionFor(client_id)),
                   ErrorCode::OK);
         ASSERT_EQ(segment_access.MountSegment(segment1, SessionFor(client_id)),
@@ -1649,7 +1630,7 @@ TEST_F(SegmentTest, SharedNameIndexesSurviveReverseUnmountOrder) {
     }
 
     {
-        auto allocator_access = segment_manager.getAllocatorAccess();
+        auto allocator_access = segment_manager.AcquireReadAccess();
         auto ordered =
             allocator_access.GetHostOrderedSegments("host1", "test_key");
         ASSERT_EQ(ordered.size(), 1u);
@@ -1657,13 +1638,12 @@ TEST_F(SegmentTest, SharedNameIndexesSurviveReverseUnmountOrder) {
     }
 
     {
-        auto segment_access = segment_manager.getSegmentAccess();
-        size_t metrics_dec_capacity = 0;
-        ASSERT_EQ(segment_access.PrepareUnmountSegment(segment1.id,
-                                                       metrics_dec_capacity),
+        auto segment_access = segment_manager.AcquireWriteAccess();
+        size_t unmount_generation = 0;
+        ASSERT_EQ(segment_access.BeginUnmount(segment1.id, unmount_generation),
                   ErrorCode::OK);
-        ASSERT_EQ(segment_access.CommitUnmountSegment(segment1.id, client_id,
-                                                      metrics_dec_capacity),
+        ASSERT_EQ(segment_access.FinishUnmount(segment1.id, client_id,
+                                               unmount_generation),
                   ErrorCode::OK);
         EXPECT_TRUE(segment_access.ExistsSegmentName(segment0.name));
         EXPECT_TRUE(segment_access.IsSegmentAllocatable(segment0.name));
@@ -1675,7 +1655,7 @@ TEST_F(SegmentTest, SharedNameIndexesSurviveReverseUnmountOrder) {
     }
 
     {
-        auto allocator_access = segment_manager.getAllocatorAccess();
+        auto allocator_access = segment_manager.AcquireReadAccess();
         auto ordered =
             allocator_access.GetHostOrderedSegments("host1", "test_key");
         ASSERT_EQ(ordered.size(), 1u);
@@ -1683,19 +1663,18 @@ TEST_F(SegmentTest, SharedNameIndexesSurviveReverseUnmountOrder) {
     }
 
     {
-        auto segment_access = segment_manager.getSegmentAccess();
-        size_t metrics_dec_capacity = 0;
-        ASSERT_EQ(segment_access.PrepareUnmountSegment(segment0.id,
-                                                       metrics_dec_capacity),
+        auto segment_access = segment_manager.AcquireWriteAccess();
+        size_t unmount_generation = 0;
+        ASSERT_EQ(segment_access.BeginUnmount(segment0.id, unmount_generation),
                   ErrorCode::OK);
-        ASSERT_EQ(segment_access.CommitUnmountSegment(segment0.id, client_id,
-                                                      metrics_dec_capacity),
+        ASSERT_EQ(segment_access.FinishUnmount(segment0.id, client_id,
+                                               unmount_generation),
                   ErrorCode::OK);
         EXPECT_FALSE(segment_access.ExistsSegmentName(segment0.name));
     }
 
     {
-        auto allocator_access = segment_manager.getAllocatorAccess();
+        auto allocator_access = segment_manager.AcquireReadAccess();
         auto ordered =
             allocator_access.GetHostOrderedSegments("host1", "test_key");
         EXPECT_TRUE(ordered.empty());
@@ -1703,7 +1682,7 @@ TEST_F(SegmentTest, SharedNameIndexesSurviveReverseUnmountOrder) {
 }
 
 TEST_F(SegmentTest, HostOrderedSegmentsRotateWithinSameHostByKey) {
-    SegmentManager segment_manager;
+    SegmentPool segment_manager;
 
     Segment segment_a;
     segment_a.id = generate_uuid();
@@ -1721,7 +1700,7 @@ TEST_F(SegmentTest, HostOrderedSegmentsRotateWithinSameHostByKey) {
 
     UUID client_id = generate_uuid();
     {
-        auto segment_access = segment_manager.getSegmentAccess();
+        auto segment_access = segment_manager.AcquireWriteAccess();
         ASSERT_EQ(segment_access.MountSegment(segment_a, SessionFor(client_id)),
                   ErrorCode::OK);
         ASSERT_EQ(segment_access.MountSegment(segment_b, SessionFor(client_id)),
@@ -1733,7 +1712,7 @@ TEST_F(SegmentTest, HostOrderedSegmentsRotateWithinSameHostByKey) {
     std::sort(sorted_segments.begin(), sorted_segments.end());
     const size_t start = std::hash<std::string>{}(key) % sorted_segments.size();
 
-    auto allocator_access = segment_manager.getAllocatorAccess();
+    auto allocator_access = segment_manager.AcquireReadAccess();
     auto ordered = allocator_access.GetHostOrderedSegments("host1", key);
     ASSERT_EQ(ordered.size(), 2u);
     EXPECT_EQ(ordered[0], sorted_segments[start]);
@@ -1742,7 +1721,7 @@ TEST_F(SegmentTest, HostOrderedSegmentsRotateWithinSameHostByKey) {
 }
 
 TEST_F(SegmentTest, PrepareUnmountDrainedSegment) {
-    SegmentManager segment_manager;
+    SegmentPool segment_manager;
 
     Segment segment;
     segment.id = generate_uuid();
@@ -1752,24 +1731,23 @@ TEST_F(SegmentTest, PrepareUnmountDrainedSegment) {
 
     UUID client_id = generate_uuid();
 
-    auto segment_access = segment_manager.getSegmentAccess();
+    auto segment_access = segment_manager.AcquireWriteAccess();
     ASSERT_EQ(segment_access.MountSegment(segment, SessionFor(client_id)),
               ErrorCode::OK);
-    ASSERT_EQ(segment_access.SetSegmentStatusByName(segment.name,
-                                                    SegmentStatus::DRAINED),
+    ASSERT_EQ(segment_access.SetRegistrationStatus(segment.name,
+                                                   SegmentStatus::DRAINED),
               ErrorCode::OK);
 
-    size_t metrics_dec_capacity = 0;
-    ASSERT_EQ(
-        segment_access.PrepareUnmountSegment(segment.id, metrics_dec_capacity),
-        ErrorCode::OK);
-    ASSERT_EQ(segment_access.CommitUnmountSegment(segment.id, client_id,
-                                                  metrics_dec_capacity),
+    size_t unmount_generation = 0;
+    ASSERT_EQ(segment_access.BeginUnmount(segment.id, unmount_generation),
               ErrorCode::OK);
+    ASSERT_EQ(
+        segment_access.FinishUnmount(segment.id, client_id, unmount_generation),
+        ErrorCode::OK);
 
     std::vector<Segment> empty_segments;
     std::vector<UUID> empty_client_ids;
-    ValidateMountedSegments(segment_manager, empty_segments, empty_client_ids);
+    ValidateMountedSegments(segment_access, empty_segments, empty_client_ids);
 }
 
 // ReMountSegmentSuccess:
@@ -1777,9 +1755,9 @@ TEST_F(SegmentTest, PrepareUnmountDrainedSegment) {
 // 2. Remount two segments: A and B where A is already mounted and B is a new
 // segment. The remount operation return success.
 // 3. Only use ValidateMountedSegments function to validate the status of
-// SegmentManager. Do not use other interfaces for validation.
+// SegmentPool. Do not use other interfaces for validation.
 TEST_F(SegmentTest, ReMountSegmentSuccess) {
-    SegmentManager segment_manager;
+    SegmentPool segment_manager;
 
     // Create and mount segment A
     Segment segment_a;
@@ -1791,12 +1769,12 @@ TEST_F(SegmentTest, ReMountSegmentSuccess) {
     UUID client_id = generate_uuid();
 
     // Get segment access and mount segment A
-    auto segment_access = segment_manager.getSegmentAccess();
+    auto segment_access = segment_manager.AcquireWriteAccess();
     ASSERT_EQ(segment_access.MountSegment(segment_a, SessionFor(client_id)),
               ErrorCode::OK);
 
     // Verify segment A is mounted correctly
-    ValidateMountedSegment(segment_manager, segment_a, client_id);
+    ValidateMountedSegment(segment_access, segment_a, client_id);
 
     // Create segment B
     Segment segment_b;
@@ -1813,7 +1791,7 @@ TEST_F(SegmentTest, ReMountSegmentSuccess) {
 
     // Verify both segments are mounted correctly
     std::vector<UUID> client_ids = {client_id, client_id};
-    ValidateMountedSegments(segment_manager, segments_to_remount, client_ids);
+    ValidateMountedSegments(segment_access, segments_to_remount, client_ids);
 }
 
 // ReMountUnmountingSegment:
@@ -1823,9 +1801,9 @@ TEST_F(SegmentTest, ReMountSegmentSuccess) {
 // UNAVAILABLE_IN_CURRENT_STATUS.
 // 4. CommitUnmount segment A;
 // 5. Only use ValidateMountedSegments function to validate the status of
-// SegmentManager. Do not use other interfaces for validation.
+// SegmentPool. Do not use other interfaces for validation.
 TEST_F(SegmentTest, ReMountUnmountingSegment) {
-    SegmentManager segment_manager;
+    SegmentPool segment_manager;
 
     // Create and mount segment A
     Segment segment_a;
@@ -1837,17 +1815,16 @@ TEST_F(SegmentTest, ReMountUnmountingSegment) {
     UUID client_id = generate_uuid();
 
     // Get segment access and mount segment A
-    auto segment_access = segment_manager.getSegmentAccess();
+    auto segment_access = segment_manager.AcquireWriteAccess();
     ASSERT_EQ(segment_access.MountSegment(segment_a, SessionFor(client_id)),
               ErrorCode::OK);
 
     // Verify segment A is mounted correctly
-    ValidateMountedSegment(segment_manager, segment_a, client_id);
+    ValidateMountedSegment(segment_access, segment_a, client_id);
 
     // Prepare unmount segment A
-    size_t metrics_dec_capacity = 0;
-    ASSERT_EQ(segment_access.PrepareUnmountSegment(segment_a.id,
-                                                   metrics_dec_capacity),
+    size_t unmount_generation = 0;
+    ASSERT_EQ(segment_access.BeginUnmount(segment_a.id, unmount_generation),
               ErrorCode::OK);
 
     // Attempt to remount segment A while it's in UNMOUNTING state
@@ -1857,14 +1834,14 @@ TEST_F(SegmentTest, ReMountUnmountingSegment) {
               ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 
     // Complete the unmount process
-    ASSERT_EQ(segment_access.CommitUnmountSegment(segment_a.id, client_id,
-                                                  metrics_dec_capacity),
+    ASSERT_EQ(segment_access.FinishUnmount(segment_a.id, client_id,
+                                           unmount_generation),
               ErrorCode::OK);
 
     // Verify segment is completely unmounted
     std::vector<Segment> empty_segment_vec;
     std::vector<UUID> empty_client_ids_vec;
-    ValidateMountedSegments(segment_manager, empty_segment_vec,
+    ValidateMountedSegments(segment_access, empty_segment_vec,
                             empty_client_ids_vec);
 }
 
@@ -1875,8 +1852,8 @@ TEST_F(SegmentTest, ReMountUnmountingSegment) {
 // 3. Test GetAllSegments, verify the return value is correct.
 // 4. Test QuerySegments, verify the return value is correct.
 TEST_F(SegmentTest, QuerySegments) {
-    SegmentManager segment_manager;
-    auto segment_access = segment_manager.getSegmentAccess();
+    SegmentPool segment_manager;
+    auto segment_access = segment_manager.AcquireWriteAccess();
 
     // Create 10 different segments with different names and client IDs
     std::vector<Segment> segments;
@@ -1906,7 +1883,7 @@ TEST_F(SegmentTest, QuerySegments) {
     }
 
     // Verify all segments are mounted correctly
-    ValidateMountedSegments(segment_manager, segments, client_ids);
+    ValidateMountedSegments(segment_access, segments, client_ids);
 
     // Test GetClientSegments for each client
     for (size_t i = 0; i < client_ids.size(); i++) {

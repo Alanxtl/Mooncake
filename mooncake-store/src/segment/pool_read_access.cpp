@@ -13,16 +13,6 @@ const RegionResource* SegmentPool::ReadAccess::GetResource(
     return driver ? driver->GetResource(mounted.segment.id) : nullptr;
 }
 
-std::shared_ptr<BufferAllocatorBase> SegmentPool::ReadAccess::GetAllocator(
-    const UUID& region_id) const {
-    auto mounted = catalog_.Find(region_id);
-    if (mounted == nullptr) {
-        return nullptr;
-    }
-    const auto* resource = GetResource(*mounted);
-    return resource ? resource->allocator() : nullptr;
-}
-
 ErrorCode SegmentPool::ReadAccess::QueryAllocationCandidates(
     std::string_view name, AllocationCandidateKind kind, size_t& used,
     size_t& capacity) const {
@@ -63,7 +53,8 @@ bool SegmentPool::ReadAccess::IsInactive(
 }
 
 SegmentPool::ReadAccess::ReadAccess(AccessKey, const SegmentPool& segment_pool)
-    : lock_(segment_pool.pool_mutex_),
+    : TopologyView(segment_pool),
+      lock_(segment_pool.pool_mutex_),
       catalog_(segment_pool.catalog_),
       drivers_(segment_pool.region_drivers_),
       placement_(segment_pool.placement_index_) {}

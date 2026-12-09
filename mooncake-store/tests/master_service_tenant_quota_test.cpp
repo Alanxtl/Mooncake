@@ -374,7 +374,7 @@ class MasterServiceTenantQuotaTest : public ::testing::Test {
         next_segment_offset_ += size + 4096;
 
         auto segment_access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::MemoryPool(service).AcquireWriteAccess();
         return segment_access.MountSegment(
             segment, std::make_shared<ClientLivenessRecord>(
                          generate_uuid(), ClientLivenessRecord::Clock::now()));

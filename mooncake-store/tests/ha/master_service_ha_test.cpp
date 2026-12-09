@@ -1104,8 +1104,8 @@ class MasterServiceHATest : public ::testing::Test {
             return false;
         }
 
-        auto segment_lock = std::make_unique<ScopedSegmentAccess>(
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess());
+        auto segment_lock = std::make_unique<SegmentPool::WriteAccess>(
+            MasterServiceTestPeer::MemoryPool(service).AcquireWriteAccess());
         auto task = std::async(std::launch::async, std::move(create_task));
         const metadata::Namespace* ns =
             MasterServiceTestPeer::Namespaces(service).Lookup(tenant_id);
@@ -1157,9 +1157,9 @@ class MasterServiceHATest : public ::testing::Test {
     static size_t SegmentAllocatedSizeForTesting(MasterService& service,
                                                  const std::string& name) {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getAllocatorAccess();
-        const auto* allocators =
-            access.getAllocatorManager().getAllocators(name);
+            MasterServiceTestPeer::MemoryPool(service).AcquireReadAccess();
+        auto snapshot = access.SnapshotPlacement();
+        const auto* allocators = snapshot.getAllocators(name);
         EXPECT_NE(allocators, nullptr);
         EXPECT_EQ(allocators == nullptr ? 0 : allocators->size(), 1);
         const auto allocator = allocators == nullptr || allocators->empty()
@@ -1185,13 +1185,13 @@ class MasterServiceHATest : public ::testing::Test {
         accessor.Erase();
     }
 
-    static void PrepareUnmountSegmentForTesting(MasterService& service,
-                                                const UUID& segment_id) {
+    static void BeginUnmountForTesting(MasterService& service,
+                                       const UUID& segment_id) {
         auto segment_access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
-        size_t metrics_dec_capacity = 0;
-        ASSERT_EQ(ErrorCode::OK, segment_access.PrepareUnmountSegment(
-                                     segment_id, metrics_dec_capacity));
+            MasterServiceTestPeer::MemoryPool(service).AcquireWriteAccess();
+        size_t unmount_generation = 0;
+        ASSERT_EQ(ErrorCode::OK,
+                  segment_access.BeginUnmount(segment_id, unmount_generation));
     }
 
     static std::vector<ReplicaID> MarkCompletedReplicasRemovedForTesting(
@@ -1231,7 +1231,7 @@ class MasterServiceHATest : public ::testing::Test {
     static int64_t GetLocalDiskUsedBytesForTesting(
         MasterService& service, const std::string& segment_name) {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getAllocatorAccess();
+            MasterServiceTestPeer::MemoryPool(service).AcquireReadAccess();
         auto client_id = access.GetOwnerClientId(segment_name);
         if (!client_id) {
             return 0;
@@ -3869,6 +3869,54 @@ TEST_F(MasterServiceHATest, RemountRejectsCxlForStandbyMemorySegment) {
     ASSERT_TRUE(service.ReMountSegment({correct}, generate_uuid()).has_value());
 }
 
+TEST_F(MasterServiceHATest, StandbyCxlAllocationIsChargedOnceAcrossRemount) {
+    const std::string name = "cxl-binding";
+    const std::string endpoint = "client-transport";
+    MasterService service(MasterServiceConfig::builder()
+                              .set_enable_ha(false)
+                              .set_enable_cxl(true)
+                              .set_cxl_path("shared-region")
+                              .set_cxl_size(kDefaultSegmentSize)
+                              .build());
+    auto object = MakeStandbyObject("cxl-key", name, 4096);
+    auto& descriptor = object.metadata.replicas.front()
+                           .get_memory_descriptor()
+                           .buffer_descriptor;
+    descriptor.buffer_address_ = 0;
+    descriptor.protocol_ = "cxl";
+    auto topology = MakeStandbyMemorySegment(endpoint);
+    topology.segment_name = name;
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot({object}, 7, {topology}));
+    EXPECT_EQ(service.GetStorageUsageSnapshot().memory.used_bytes, 4096u);
+    auto segment = MakeSegment(name);
+    segment.te_endpoint = endpoint;
+    segment.protocol = "cxl";
+    const auto owner = generate_uuid();
+    auto adopted = service.ReMountSegment({segment}, owner);
+    ASSERT_TRUE(adopted) << adopted.error();
+    auto readable = service.GetReplicaList("cxl-key", kDefaultTenant);
+    ASSERT_TRUE(readable);
+    const auto& restored =
+        readable->replicas.front().get_memory_descriptor().buffer_descriptor;
+    EXPECT_EQ(restored.transport_endpoint_, name);
+    EXPECT_EQ(restored.buffer_address_, 0u);
+    ReplicateConfig request;
+    request.preferred_segments = {name};
+    auto fresh =
+        service.PutStart(owner, "fresh-cxl", kDefaultTenant, 4096, request);
+    ASSERT_TRUE(fresh) << fresh.error();
+    EXPECT_NE(fresh->front()
+                  .get_memory_descriptor()
+                  .buffer_descriptor.buffer_address_,
+              0u);
+    EXPECT_EQ(service.GetStorageUsageSnapshot().memory.used_bytes, 8192u);
+    ASSERT_TRUE(service.PutEnd(owner, "fresh-cxl", kDefaultTenant,
+                               ReplicaType::MEMORY));
+    ASSERT_TRUE(service.Remove("cxl-key", kDefaultTenant, true));
+    ASSERT_TRUE(service.Remove("fresh-cxl", kDefaultTenant, true));
+    EXPECT_EQ(service.GetStorageUsageSnapshot().memory.used_bytes, 0u);
+}
+
 TEST_F(MasterServiceHATest, RestoreFromStandbyPreservesCxlBufferDescriptor) {
     MasterService service(
         MasterServiceConfig::builder().set_enable_ha(false).build());
@@ -3991,6 +4039,55 @@ TEST_F(MasterServiceHATest, RestoreFromStandbyPreservesNoFBufferDescriptor) {
     ASSERT_EQ(public_replicas->replicas.size(), 1);
     EXPECT_TRUE(public_replicas->replicas.front().is_nof_replica());
 }
+
+#ifdef USE_NOF
+TEST_F(MasterServiceHATest, NoFRestoreReservesLiveExtentBeforeServing) {
+    for (const bool mounted_before_restore : {false, true}) {
+        MasterService service(
+            MasterServiceConfig::builder()
+                .set_memory_allocator(BufferAllocatorType::OFFSET)
+                .set_enable_ha(false)
+                .build());
+        const auto owner = generate_uuid();
+        const auto disk = MakeNoFSegment("namespace", "target", 0);
+        if (mounted_before_restore)
+            ASSERT_TRUE(service.MountNoFSegment(disk, owner));
+        StandbyObjectMetadata metadata;
+        metadata.client_id = owner;
+        metadata.size = 4096;
+        Replica::Descriptor replica;
+        replica.id = 42;
+        replica.status = ReplicaStatus::COMPLETE;
+        NoFDescriptor nof;
+        nof.buffer_descriptor = {4096, 0, "nvmeof", disk.te_endpoint};
+        replica.descriptor_variant = nof;
+        metadata.replicas.push_back(replica);
+        ASSERT_TRUE(service.RestoreFromStandbySnapshot(
+            {{kDefaultTenant.value(), "restored", metadata}}, 7, {}));
+        EXPECT_EQ(service.GetStorageUsageSnapshot().nof.used_bytes, 4096u);
+        if (!mounted_before_restore)
+            ASSERT_TRUE(service.ReMountNoFSegment({disk}, owner));
+        EXPECT_EQ(service.GetStorageUsageSnapshot().nof.used_bytes, 4096u);
+        ReplicateConfig config;
+        config.replica_num = 0;
+        config.nof_replica_num = 1;
+        auto fresh =
+            service.PutStart(owner, "fresh", kDefaultTenant, 4096, config);
+        ASSERT_TRUE(fresh) << fresh.error();
+        ASSERT_EQ(fresh->size(), 1u);
+        EXPECT_NE(fresh->front()
+                      .get_nof_descriptor()
+                      .buffer_descriptor.buffer_address_,
+                  0u);
+        ASSERT_TRUE(service.PutEnd(owner, "fresh", kDefaultTenant,
+                                   ReplicaType::NOF_SSD));
+        EXPECT_EQ(service.GetStorageUsageSnapshot().nof.used_bytes, 8192u);
+        ASSERT_TRUE(service.Remove("restored", kDefaultTenant, true));
+        ASSERT_TRUE(service.Remove("fresh", kDefaultTenant, true));
+        EXPECT_EQ(service.GetStorageUsageSnapshot().nof.used_bytes, 0u);
+    }
+}
+#endif
 
 TEST_F(MasterServiceHATest, OplogDisabledByDefaultDoesNotCreateWriter) {
     auto config = MasterServiceConfig::builder()
@@ -5906,7 +6003,7 @@ TEST_F(MasterServiceBatchRecordE2ETest,
                        "batch_upsert_stale_seg");
     ReadBatchEventually(storage, 3, batch);
 
-    PrepareUnmountSegmentForTesting(service, mounted.segment_id);
+    BeginUnmountForTesting(service, mounted.segment_id);
     backend->BlockTxn();
 
     ReplicateConfig config;
@@ -5977,7 +6074,7 @@ TEST_F(MasterServiceBatchRecordE2ETest,
                        "batch_remove_stale_finalize_seg");
     ReadBatchEventually(storage, 3, batch);
 
-    PrepareUnmountSegmentForTesting(service, mounted.segment_id);
+    BeginUnmountForTesting(service, mounted.segment_id);
     backend->BlockTxn();
 
     auto remove_result = service.BatchRemove({key}, kDefaultTenant,
@@ -6890,7 +6987,7 @@ TEST_F(MasterServiceHATest, MountAndRemountRejectBeforeChangingStateWhenFull) {
         EXPECT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED, remounted.error());
     }
     std::string name, endpoint;
-    auto& manager = MasterServiceTestPeer::SegmentManager(service);
+    auto& manager = MasterServiceTestPeer::MemoryPool(service);
     EXPECT_FALSE(manager.GetSegmentBasicInfo(first.id, name, endpoint));
     EXPECT_FALSE(manager.GetSegmentBasicInfo(second.id, name, endpoint));
 
@@ -6939,7 +7036,7 @@ TEST_F(MasterServiceHATest, InvalidMountLogEntryLeavesNoSegmentOrClient) {
         EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
         std::string name, endpoint;
         EXPECT_FALSE(
-            MasterServiceTestPeer::SegmentManager(service).GetSegmentBasicInfo(
+            MasterServiceTestPeer::MemoryPool(service).GetSegmentBasicInfo(
                 segment.id, name, endpoint));
         EXPECT_FALSE(MasterServiceTestPeer(service).FindClientRecord(client));
     }
@@ -6977,7 +7074,7 @@ TEST_F(MasterServiceHATest, InvalidRemountLogEntryRejectsTheWholeGroup) {
     ASSERT_FALSE(result);
     EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
     std::string name, endpoint;
-    auto& manager = MasterServiceTestPeer::SegmentManager(service);
+    auto& manager = MasterServiceTestPeer::MemoryPool(service);
     EXPECT_FALSE(manager.GetSegmentBasicInfo(first.id, name, endpoint));
     EXPECT_FALSE(manager.GetSegmentBasicInfo(second.id, name, endpoint));
     EXPECT_FALSE(MasterServiceTestPeer(service).FindClientRecord(client));
@@ -7004,11 +7101,11 @@ TEST_F(MasterServiceHATest, InvalidUnmountLogEntryKeepsTheAllocatorLive) {
     Segment segment = MakeSegment("invalid-unmount-log-entry");
     segment.te_endpoint = std::string(kMaxOpLogObjectKeySize + 1, 'x');
     const UUID client = generate_uuid();
-    auto& manager = MasterServiceTestPeer::SegmentManager(service);
+    auto& manager = MasterServiceTestPeer::MemoryPool(service);
     {
         // Seed the registry directly to represent state admitted by an older
         // master that did not validate its mount record before installing it.
-        auto access = manager.getSegmentAccess();
+        auto access = manager.AcquireWriteAccess();
         auto session = std::make_shared<ClientLivenessRecord>(
             client, ClientLivenessRecord::Clock::now());
         ASSERT_EQ(ErrorCode::OK, access.MountSegment(segment, session));
@@ -7017,7 +7114,7 @@ TEST_F(MasterServiceHATest, InvalidUnmountLogEntryKeepsTheAllocatorLive) {
         const auto result = service.UnmountSegment(segment.id, client);
         ASSERT_FALSE(result);
         EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
-        auto access = manager.getSegmentAccess();
+        auto access = manager.AcquireWriteAccess();
         EXPECT_NE(nullptr, access.GetAllocator(segment.id));
     }
 }
@@ -8821,7 +8918,7 @@ TEST_F(MasterServiceHATest,
                                    "discard_src", "discard_target")
                         .has_value());
         if (dead) {
-            PrepareUnmountSegmentForTesting(service, src.segment_id);
+            BeginUnmountForTesting(service, src.segment_id);
             ASSERT_TRUE(
                 HasInvalidMemoryHandleForTesting(service, kDefaultTenant, key));
         }
@@ -8890,7 +8987,7 @@ TEST_F(MasterServiceHATest,
                                                /*enable_offloading=*/false)
                         .has_value());
         if (dead) {
-            PrepareUnmountSegmentForTesting(service, source.segment_id);
+            BeginUnmountForTesting(service, source.segment_id);
             ASSERT_TRUE(
                 HasInvalidMemoryHandleForTesting(service, kDefaultTenant, key));
         }

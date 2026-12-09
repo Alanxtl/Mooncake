@@ -23,6 +23,7 @@
 #include "kv_cache_kind.h"
 #include "types.h"
 #include "allocator.h"
+#include "segment_allocator_registration.h"
 #include "master_metric_manager.h"
 
 namespace mooncake {
@@ -835,6 +836,13 @@ class Replica {
         return true;
     }
 
+    void BindMemoryRegistration(
+        const SegmentAllocatorRegistration& registration) {
+        registration.BindBuffer(*std::get<MemoryReplicaData>(data_).buffer);
+    }
+    void ReplaceNoFBuffer(std::unique_ptr<AllocatedBuffer> buffer) {
+        std::get<NoFReplicaData>(data_).buffer = std::move(buffer);
+    }
     [[nodiscard]] bool has_invalid_nof_handle() const {
         if (is_nof_replica()) {
             const auto& nof_data = std::get<NoFReplicaData>(data_);

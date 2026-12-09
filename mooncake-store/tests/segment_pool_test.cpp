@@ -254,6 +254,113 @@ TEST(SegmentPoolTest, RestoreReturnsImportedBuffersInInputOrder) {
     CommitUnmount(pool, segment, client);
 }
 
+TEST(SegmentPoolTest, PartialAllocationRollsBackOnlyForStrictRequests) {
+    SegmentPool pool(Drivers());
+    const auto client = generate_uuid();
+    ASSERT_EQ(pool.AcquireWriteAccess().MountSegment(
+                  MakeSegment(1, "only-region"), client),
+              ErrorCode::OK);
+    const auto baseline = pool.GetMemoryUsage();
+    ReplicaAllocationRequest request{
+        .replicas = {.size = 4096,
+                     .count = 2,
+                     .mode = ReplicaAllocationMode::Strict},
+        .placement = {},
+        .host_affinity = {}};
+    auto strict = pool.AllocateReplicas(request);
+    ASSERT_FALSE(strict);
+    EXPECT_EQ(strict.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_EQ(pool.GetMemoryUsage().used_bytes, baseline.used_bytes);
+    request.replicas.mode = ReplicaAllocationMode::BestEffort;
+    auto partial = pool.AllocateReplicas(request);
+    ASSERT_TRUE(partial);
+    ASSERT_EQ(partial->size(), 1u);
+    EXPECT_EQ(pool.GetMemoryUsage().used_bytes, baseline.used_bytes + 4096);
+    partial->clear();
+    EXPECT_EQ(pool.GetMemoryUsage().used_bytes, baseline.used_bytes);
+    EXPECT_EQ(pool.GetMemoryUsage().capacity_bytes, baseline.capacity_bytes);
+}
+
+TEST(SegmentPoolTest, RestoreThenAllocateKeepsMemoryAndNoFExtentsDistinct) {
+    SegmentPool pool(Drivers());
+    const auto client = generate_uuid();
+    auto memory = MakeSegment(1, "dram");
+    auto disk = MakeSegment(2, "disk", "nvmeof");
+    disk.base = 0;
+    std::vector<std::unique_ptr<AllocatedBuffer>> live;
+    for (const auto& region : {memory, disk}) {
+        auto topology = pool.AcquireWriteAccess();
+        const std::vector<AllocatedBuffer::Descriptor> descriptors{
+            {4096, region.base, region.protocol, region.te_endpoint}};
+        auto txn = topology.PrepareRestore(region, client, descriptors);
+        ASSERT_TRUE(txn);
+        ASSERT_EQ(txn->Commit(topology), ErrorCode::OK);
+        auto imported = txn->TakeImportedBuffers();
+        live.push_back(std::move(imported.front()));
+    }
+    EXPECT_EQ(pool.GetMemoryUsage().used_bytes, 8192u);
+    for (const auto medium : {ReplicaType::MEMORY, ReplicaType::NOF_SSD}) {
+        ReplicaAllocationRequest request{
+            .replicas = {.size = 4096, .type = medium},
+            .placement = {},
+            .host_affinity = {}};
+        auto next = pool.AllocateReplicas(request);
+        ASSERT_TRUE(next);
+        const auto replica = next->front().get_descriptor();
+        const auto& descriptor =
+            medium == ReplicaType::MEMORY
+                ? replica.get_memory_descriptor().buffer_descriptor
+                : replica.get_nof_descriptor().buffer_descriptor;
+        const auto& region = medium == ReplicaType::MEMORY ? memory : disk;
+        EXPECT_EQ(descriptor.transport_endpoint_, region.te_endpoint);
+        EXPECT_NE(descriptor.buffer_address_, region.base);
+        EXPECT_EQ(pool.GetMemoryUsage().used_bytes, 12288u);
+    }
+    live.clear();
+    EXPECT_EQ(pool.GetMemoryUsage().used_bytes, 0u);
+}
+
+TEST(SegmentPoolTest, CxlRestoreReservesOffsetsAcrossClientBindings) {
+    SegmentPool pool(Drivers(true));
+    auto a = MakeSegment(1, "binding-a", "cxl");
+    auto b = MakeSegment(2, "binding-b", "cxl");
+    ASSERT_EQ(pool.AcquireWriteAccess().MountSegment(a, generate_uuid()),
+              ErrorCode::OK);
+    ASSERT_EQ(pool.AcquireWriteAccess().MountSegment(b, generate_uuid()),
+              ErrorCode::OK);
+    std::vector<AllocatedBuffer::Descriptor> descriptors;
+    {
+        std::vector<Replica> live;
+        for (const auto& binding : {a, b}) {
+            auto allocated = pool.AllocateInSegment(
+                binding.name, AllocationCandidateKind::CXL, 4096);
+            ASSERT_TRUE(allocated);
+            descriptors.push_back(allocated->get_descriptor()
+                                      .get_memory_descriptor()
+                                      .buffer_descriptor);
+            live.push_back(std::move(*allocated));
+        }
+    }
+    auto restored = pool.PrepareCxlRestore(descriptors);
+    ASSERT_TRUE(restored);
+    pool.CommitCxlRestore(restored->allocator);
+    EXPECT_EQ(pool.GetMemoryUsage().capacity_bytes, kRegionSize);
+    EXPECT_EQ(pool.GetMemoryUsage().used_bytes, 8192u);
+    for (const auto& region : {a, b}) {
+        auto next = pool.AllocateInSegment(region.name,
+                                           AllocationCandidateKind::CXL, 4096);
+        ASSERT_TRUE(next);
+        auto desc =
+            next->get_descriptor().get_memory_descriptor().buffer_descriptor;
+        EXPECT_EQ(desc.transport_endpoint_, region.name);
+        for (const auto& occupied : descriptors)
+            EXPECT_NE(desc.buffer_address_, occupied.buffer_address_);
+        EXPECT_EQ(pool.GetMemoryUsage().used_bytes, 12288u);
+    }
+    restored->buffers.clear();
+    EXPECT_EQ(pool.GetMemoryUsage().used_bytes, 0u);
+}
+
 TEST(SegmentPoolTest, RollbackRestoresOriginalLifecycleState) {
     SegmentPool pool(Drivers());
     const UUID client = generate_uuid();

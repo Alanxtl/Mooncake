@@ -6,7 +6,8 @@
 
 namespace mooncake {
 SegmentPool::WriteAccess::WriteAccess(AccessKey, SegmentPool& segment_pool)
-    : segment_pool_(segment_pool),
+    : TopologyView(segment_pool),
+      segment_pool_(segment_pool),
       lock_(segment_pool.pool_mutex_),
       catalog_(segment_pool.catalog_) {}
 
@@ -96,6 +97,11 @@ ErrorCode SegmentPool::WriteAccess::RestoreUnmountedRegion(
                    << ", driver_present=" << (driver != nullptr);
         return ErrorCode::INTERNAL_ERROR;
     }
+    auto session = resource->candidate->registration()->GetClientSession();
+    resource->candidate->ReplaceRegistration(
+        std::make_shared<SegmentAllocatorRegistration>(
+            resource->allocator(), SegmentLifetime(session),
+            previous_status == SegmentStatus::OK));
     return TransitionRegion(*mounted, *resource, previous_status);
 }
 
@@ -179,6 +185,11 @@ ErrorCode SegmentPool::WriteAccess::EraseUnmountedRegion(
     const bool removed = catalog_.Erase(segment_id);
     DCHECK(removed);
     if (capacity_accounted) {
+        if (record.kind == RegionKind::NOF) {
+            MasterMetricManager::instance().dec_total_nof_capacity(
+                record.segment.name, record.segment.size);
+            return ErrorCode::OK;
+        }
         MasterMetricManager::instance().dec_total_mem_capacity(
             record.segment.name, record.segment.size);
         if (catalog_.RegionIds(record.segment.name).empty()) {
@@ -222,6 +233,9 @@ ErrorCode SegmentPool::WriteAccess::SetSegmentStatusByName(
 ErrorCode SegmentPool::WriteAccess::TransitionRegion(
     const MountedRegion& mounted, RegionResource& resource,
     SegmentStatus status) {
+    auto& reg = *resource.candidate->registration();
+    reg.SetAllocatable(status == SegmentStatus::OK);
+    if (status == SegmentStatus::UNMOUNTING) reg.Invalidate();
     auto& driver = *segment_pool_.GetDriver(mounted.kind);
     if (status == SegmentStatus::OK) {
         if (!resource.active && !driver.Reactivate(mounted.segment.id)) {
@@ -253,6 +267,8 @@ void SegmentPool::WriteAccess::Clear() noexcept {
     segment_pool_.ReleaseCapacityMetrics();
     segment_pool_.placement_index_.Clear();
     catalog_.Clear();
+    segment_pool_.drain_fences_.clear();
+    segment_pool_.retained_names_.clear();
 }
 
 }  // namespace mooncake
